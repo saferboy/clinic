@@ -1,10 +1,11 @@
-import { Injectable, NotFoundException, Logger, ConflictException } from '@nestjs/common';
+import { Injectable, NotFoundException, Logger, ConflictException, BadRequestException } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { CreateClientGroupDto } from './dto/create-client-group.dto';
 import { UpdateClientGroupDto } from './dto/update-client-group.dto';
 import { GetClientGroupsQueryDto } from './dto/get-client-groups-query.dto';
 import { ICurrentUser } from '../../common/interfaces/current-user.interface';
 
+import { freeUniqueValue } from '../../common/utils/soft-delete.util';
 @Injectable()
 export class ClientGroupsService {
   private readonly logger = new Logger(ClientGroupsService.name);
@@ -124,9 +125,14 @@ export class ClientGroupsService {
 
   async remove(id: number) {
     await this.findOne(id);
+    const deletedRow = await this.prisma.clientGroup.findUniqueOrThrow({ where: { id }, select: { name: true } });
+    const clients = await this.prisma.client.count({ where: { group_id: id, deleted_at: null } });
+    if (clients > 0) {
+      throw new BadRequestException(`Bu guruhda ${clients} ta mijoz bor. Avval ularni boshqa guruhga o'tkazing`);
+    }
     return this.prisma.clientGroup.update({
       where: { id },
-      data: { deleted_at: new Date() },
+      data: { deleted_at: new Date(), name: freeUniqueValue(deletedRow.name, id, 100) },
     });
   }
 

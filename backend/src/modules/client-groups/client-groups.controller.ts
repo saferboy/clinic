@@ -1,20 +1,20 @@
-import { Body, Controller, Delete, Get, Param, ParseIntPipe, Patch, Post, Query, Request, UseGuards } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, ParseIntPipe, Patch, Post, Query, Request } from '@nestjs/common';
 import { ApiTags, ApiBearerAuth } from '@nestjs/swagger';
-import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { CreateClientGroupDto } from './dto/create-client-group.dto';
 import { UpdateClientGroupDto } from './dto/update-client-group.dto';
 import { GetClientGroupsQueryDto } from './dto/get-client-groups-query.dto';
 import { ClientGroupsService } from './client-groups.service';
 import { ICurrentUser } from '../../common/interfaces/current-user.interface';
+import { Permissions } from '../../common/decorators';
 
 @ApiTags('client-groups')
 @ApiBearerAuth('bearer')
-@UseGuards(JwtAuthGuard)
 @Controller('client-groups')
 export class ClientGroupsController {
   constructor(private readonly clientGroupsService: ClientGroupsService) {}
 
   @Post()
+  @Permissions('client-group:create')
   async create(@Request() req: { user: ICurrentUser }, @Body() dto: CreateClientGroupDto) {
     const clientGroup = await this.clientGroupsService.create(dto, req.user);
     return {
@@ -24,6 +24,7 @@ export class ClientGroupsController {
   }
 
   @Get()
+  @Permissions('client-group:read', 'client:read') // mijoz formasi va filtrlari uchun
   async findMany(@Query() query: GetClientGroupsQueryDto) {
     const result = await this.clientGroupsService.findMany(query);
     return {
@@ -33,6 +34,7 @@ export class ClientGroupsController {
   }
 
   @Get(':id')
+  @Permissions('client-group:read')
   async findOne(@Param('id', ParseIntPipe) id: number) {
     const result = await this.clientGroupsService.findOne(id);
     return {
@@ -42,6 +44,7 @@ export class ClientGroupsController {
   }
 
   @Patch(':id')
+  @Permissions('client-group:update')
   async update(@Param('id', ParseIntPipe) id: number, @Request() req: { user: ICurrentUser }, @Body() dto: UpdateClientGroupDto) {
     const clientGroup = await this.clientGroupsService.update(id, dto, req.user);
     return {
@@ -51,6 +54,7 @@ export class ClientGroupsController {
   }
 
   @Delete(':id')
+  @Permissions('client-group:delete')
   async remove(@Param('id', ParseIntPipe) id: number) {
     await this.clientGroupsService.remove(id);
     return {

@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException, ConflictException, Logger } from '@nestjs/common';
+import { Injectable, NotFoundException, ConflictException, Logger, BadRequestException } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { CreateDepartmentDto } from './dto/create-department.dto';
 import { UpdateDepartmentDto } from './dto/update-department.dto';
@@ -6,6 +6,7 @@ import { GetDepartmentsQueryDto } from './dto/get-departments-query.dto';
 import { ICurrentUser } from '../../common/interfaces/current-user.interface';
 import { RecordStatus } from '@prisma/client';
 
+import { freeUniqueValue } from '../../common/utils/soft-delete.util';
 @Injectable()
 export class DepartmentsService {
   private readonly logger = new Logger(DepartmentsService.name);
@@ -140,6 +141,7 @@ export class DepartmentsService {
 
   async remove(id: number) {
     const existing = await this.findOne(id);
+    const deletedRow = await this.prisma.department.findUniqueOrThrow({ where: { id }, select: { name: true } });
 
     // Bog'liq yozuvlarni tekshirish
     const [roomCount, serviceCount] = await Promise.all([
@@ -151,11 +153,9 @@ export class DepartmentsService {
       }),
     ]);
 
-    // Ogohlantirish (agar bog'liq yozuvlar bo'lsa)
     if (roomCount > 0 || serviceCount > 0) {
-      this.logger.warn(
-        `Department ${id} has ${roomCount} rooms and ${serviceCount} services. ` +
-        `Their department_id will be set to NULL.`,
+      throw new BadRequestException(
+        `Bo'limda ${roomCount} ta xona va ${serviceCount} ta xizmat bor. Avval ularni boshqa bo'limga o'tkazing yoki o'chiring`,
       );
     }
 
@@ -165,6 +165,7 @@ export class DepartmentsService {
       data: {
         status: RecordStatus.INACTIVE,
         deleted_at: new Date(),
+        name: freeUniqueValue(deletedRow.name, id, 100),
       },
     });
   }

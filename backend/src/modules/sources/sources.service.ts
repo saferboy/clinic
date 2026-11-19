@@ -1,9 +1,10 @@
-import { Injectable, NotFoundException, Logger } from '@nestjs/common';
+import { Injectable, NotFoundException, Logger, BadRequestException } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { CreateSourceDto } from './dto/create-source.dto';
 import { UpdateSourceDto } from './dto/update-source.dto';
 import { ICurrentUser } from '../../common/interfaces/current-user.interface';
 
+import { freeUniqueValue } from '../../common/utils/soft-delete.util';
 @Injectable()
 export class SourcesService {
   private readonly logger = new Logger(SourcesService.name);
@@ -86,9 +87,14 @@ export class SourcesService {
 
   async remove(id: number) {
     await this.findOne(id);
+    const deletedRow = await this.prisma.source.findUniqueOrThrow({ where: { id }, select: { name: true } });
+    const clients = await this.prisma.client.count({ where: { source_id: id, deleted_at: null } });
+    if (clients > 0) {
+      throw new BadRequestException(`Bu manbaga ${clients} ta mijoz bog'langan. O'chirish o'rniga nofaol qiling`);
+    }
     return this.prisma.source.update({
       where: { id },
-      data: { deleted_at: new Date() },
+      data: { deleted_at: new Date(), name: freeUniqueValue(deletedRow.name, id, 100) },
     });
   }
 }

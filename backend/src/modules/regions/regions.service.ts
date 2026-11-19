@@ -2,14 +2,14 @@ import {
   Injectable,
   NotFoundException,
   Logger,
-  ConflictException,
-} from '@nestjs/common';
+  ConflictException, BadRequestException } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { CreateRegionDto } from './dto/create-region.dto';
 import { UpdateRegionDto } from './dto/update-region.dto';
 import { FilterRegionQueryDto } from './dto/filter-region-query.dto';
 import { ICurrentUser } from '../../common/interfaces/current-user.interface';
 
+import { freeUniqueValue } from '../../common/utils/soft-delete.util';
 @Injectable()
 export class RegionsService {
   private readonly logger = new Logger(RegionsService.name);
@@ -151,9 +151,19 @@ export class RegionsService {
 
   async remove(id: number) {
     await this.findOne(id);
+    const deletedRow = await this.prisma.locRegion.findUniqueOrThrow({ where: { id }, select: { name: true } });
+    const [districts, clients] = await Promise.all([
+      this.prisma.locDistrict.count({ where: { region_id: id, deleted_at: null } }),
+      this.prisma.client.count({ where: { region_id: id, deleted_at: null } }),
+    ]);
+    if (districts > 0 || clients > 0) {
+      throw new BadRequestException(
+        `Viloyatda ${districts} ta tuman va ${clients} ta mijoz bor. Avval ularni o'chiring yoki o'tkazing`,
+      );
+    }
     await this.prisma.locRegion.update({
       where: { id },
-      data: { deleted_at: new Date() },
+      data: { deleted_at: new Date(), name: freeUniqueValue(deletedRow.name, id, 100) },
     });
 
     return {

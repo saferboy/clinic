@@ -2,14 +2,14 @@ import {
   Injectable,
   NotFoundException,
   Logger,
-  ConflictException,
-} from '@nestjs/common';
+  ConflictException, BadRequestException } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { CreateDistrictDto } from './dto/create-district.dto';
 import { UpdateDistrictDto } from './dto/update-district.dto';
 import { FilterDistrictQueryDto } from './dto/filter-district-query.dto';
 import { ICurrentUser } from '../../common/interfaces/current-user.interface';
 
+import { freeUniqueValue } from '../../common/utils/soft-delete.util';
 @Injectable()
 export class DistrictsService {
   private readonly logger = new Logger(DistrictsService.name);
@@ -215,9 +215,14 @@ export class DistrictsService {
 
   async remove(id: number) {
     await this.findOne(id);
+    const deletedRow = await this.prisma.locDistrict.findUniqueOrThrow({ where: { id }, select: { name: true } });
+    const clients = await this.prisma.client.count({ where: { district_id: id, deleted_at: null } });
+    if (clients > 0) {
+      throw new BadRequestException(`Bu tumanga ${clients} ta mijoz bog'langan`);
+    }
     await this.prisma.locDistrict.update({
       where: { id },
-      data: { deleted_at: new Date() },
+      data: { deleted_at: new Date(), name: freeUniqueValue(deletedRow.name, id, 100) },
     });
 
     return {
