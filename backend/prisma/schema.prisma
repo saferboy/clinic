@@ -41,6 +41,15 @@ enum VisitStatus {
     DONE
 }
 
+enum DebtFollowupType {
+    CALL
+    SMS
+    EMAIL
+    VISIT
+    LEGAL
+    OTHER
+}
+
 enum VisitRoomStatus {
     ASSIGNED
     IN_USE
@@ -65,6 +74,8 @@ model User {
     email       String?      @db.VarChar(100)
     description String?      @db.Text
     status      RecordStatus @default(ACTIVE)
+    /// Har logout / parol o'zgarishida oshiriladi — eski JWT'lar bekor bo'ladi
+    token_version Int        @default(0)
     created_at  DateTime     @default(now())
     updated_at  DateTime     @updatedAt
     deleted_at  DateTime?
@@ -95,6 +106,7 @@ model User {
     modified_loc_regions       LocRegion[]      @relation("fk_loc_region_modified_by")
     modified_loc_districts     LocDistrict[]    @relation("fk_loc_district_modified_by")
     modified_other_paid_groups OtherPaidGroup[] @relation("fk_other_paid_group_modified_by")
+    modified_debt_followups    DebtFollowup[]   @relation("fk_debt_followup_modified_by")
 
     // Audit relations - Registered
     registered_clients           Client[]         @relation("fk_client_registered_by")
@@ -115,6 +127,7 @@ model User {
     registered_loc_regions       LocRegion[]      @relation("fk_loc_region_registered_by")
     registered_loc_districts     LocDistrict[]    @relation("fk_loc_district_registered_by")
     registered_other_paid_groups OtherPaidGroup[] @relation("fk_other_paid_group_registered_by")
+    registered_debt_followups    DebtFollowup[]   @relation("fk_debt_followup_registered_by")
 
     // Business relations
     doctor_visits Visit[]       @relation("fk_visit_doctor")
@@ -186,6 +199,7 @@ model Client {
     payments    Payment[]    @relation("fk_payment_client")
     visits      Visit[]      @relation("fk_visit_client")
     client_paid ClientPaid[] @relation("fk_client_paid_client")
+    debt_followups DebtFollowup[] @relation("fk_debt_followup_client")
 
     @@index([group_id])
     @@index([region_id])
@@ -406,6 +420,33 @@ model Payment {
     @@index([payment_type, payment_date])
     @@index([payment_date, deleted_at])
     @@map("payments")
+}
+
+/// Qarzdor mijoz bilan bog'lanish yozuvlari (qo'ng'iroq, SMS, tashrif va h.k.)
+model DebtFollowup {
+    id                 Int              @id @default(autoincrement())
+    client_id          Int              @map("client_id")
+    type               DebtFollowupType
+    note               String?          @db.Text
+    promised_date      DateTime?        @map("promised_date")
+    promised_amount    Decimal?         @map("promised_amount") @db.Decimal(15, 2)
+    next_followup_date DateTime?        @map("next_followup_date")
+    created_at         DateTime         @default(now())
+    updated_at         DateTime         @updatedAt
+    deleted_at         DateTime?
+    registered_by      Int?             @map("registered_by")
+    modified_by        Int?             @map("modified_by")
+
+    // Relations
+    client        Client @relation("fk_debt_followup_client", fields: [client_id], references: [id], onDelete: Cascade, onUpdate: Cascade)
+    register_user User?  @relation("fk_debt_followup_registered_by", fields: [registered_by], references: [id], onDelete: SetNull, onUpdate: Cascade)
+    modify_user   User?  @relation("fk_debt_followup_modified_by", fields: [modified_by], references: [id], onDelete: SetNull, onUpdate: Cascade)
+
+    @@index([client_id])
+    @@index([created_at])
+    @@index([type])
+    @@index([deleted_at])
+    @@map("debt_followups")
 }
 
 model Referral {
@@ -660,8 +701,8 @@ model VisitReferral {
     modified_by   Int?      @map("modified_by")
 
     // Relations
-    referral      Referral? @relation("fk_visit_referral_referral", fields: [referral_id], references: [id], onDelete: Cascade, onUpdate: Cascade)
-    visit         Visit?    @relation("fk_visit_referral_visit", fields: [visit_id], references: [id], onDelete: Cascade, onUpdate: Cascade)
+    referral      Referral? @relation("fk_visit_referral_referral", fields: [referral_id], references: [id], onDelete: Restrict, onUpdate: Cascade)
+    visit         Visit?    @relation("fk_visit_referral_visit", fields: [visit_id], references: [id], onDelete: Restrict, onUpdate: Cascade)
     register_user User?     @relation("fk_visit_referral_registered_by", fields: [registered_by], references: [id], onDelete: SetNull, onUpdate: Cascade)
     modify_user   User?     @relation("fk_visit_referral_modified_by", fields: [modified_by], references: [id], onDelete: SetNull, onUpdate: Cascade)
 
@@ -712,8 +753,8 @@ model VisitRoom {
     modified_by   Int?            @map("modified_by")
 
     // Relations
-    room          Room?  @relation("fk_visit_room_room", fields: [room_id], references: [id], onDelete: Cascade, onUpdate: Cascade)
-    visit         Visit? @relation("fk_visit_room_visit", fields: [visit_id], references: [id], onDelete: Cascade, onUpdate: Cascade)
+    room          Room?  @relation("fk_visit_room_room", fields: [room_id], references: [id], onDelete: Restrict, onUpdate: Cascade)
+    visit         Visit? @relation("fk_visit_room_visit", fields: [visit_id], references: [id], onDelete: Restrict, onUpdate: Cascade)
     register_user User?  @relation("fk_visit_room_registered_by", fields: [registered_by], references: [id], onDelete: SetNull, onUpdate: Cascade)
     modify_user   User?  @relation("fk_visit_room_modified_by", fields: [modified_by], references: [id], onDelete: SetNull, onUpdate: Cascade)
 
@@ -780,8 +821,8 @@ model VisitService {
     modified_by   Int?      @map("modified_by")
 
     // Relations
-    service       Service? @relation("fk_visit_service_service", fields: [service_id], references: [id], onDelete: Cascade, onUpdate: Cascade)
-    visit         Visit?   @relation("fk_visit_service_visit", fields: [visit_id], references: [id], onDelete: Cascade, onUpdate: Cascade)
+    service       Service? @relation("fk_visit_service_service", fields: [service_id], references: [id], onDelete: Restrict, onUpdate: Cascade)
+    visit         Visit?   @relation("fk_visit_service_visit", fields: [visit_id], references: [id], onDelete: Restrict, onUpdate: Cascade)
     register_user User?    @relation("fk_visit_service_registered_by", fields: [registered_by], references: [id], onDelete: SetNull, onUpdate: Cascade)
     modify_user   User?    @relation("fk_visit_service_modified_by", fields: [modified_by], references: [id], onDelete: SetNull, onUpdate: Cascade)
 
@@ -793,4 +834,25 @@ model VisitService {
     @@index([registered_by])
     @@index([modified_by])
     @@map("visit_services")
+}
+
+/// Xavfsizlik va muhim amallar jurnali (login, parol, rol/foydalanuvchi o'zgarishlari).
+/// user_id ataylab FK emas — foydalanuvchi o'chirilsa ham jurnal saqlanadi.
+model AuditLog {
+    id         Int      @id @default(autoincrement())
+    user_id    Int?     @map("user_id")
+    login      String?  @db.VarChar(50)
+    action     String   @db.VarChar(50)
+    entity     String?  @db.VarChar(50)
+    entity_id  Int?     @map("entity_id")
+    success    Boolean  @default(true)
+    details    Json?
+    ip         String?  @db.VarChar(64)
+    user_agent String?  @db.VarChar(255)
+    created_at DateTime @default(now())
+
+    @@index([user_id])
+    @@index([action])
+    @@index([created_at])
+    @@map("audit_logs")
 }
