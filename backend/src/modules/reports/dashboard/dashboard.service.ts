@@ -1,7 +1,11 @@
-import { Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { GetDashboardMetricsDto, DashboardPeriod } from './dto/get-dashboard-metrics.dto';
 import * as ExcelJS from 'exceljs';
+import { NON_BILLABLE_STATUSES } from '../../../common/finance/visit-finance';
+import { endOfDay, startOfDay, toLocalDateString } from '../../../common/utils/date.util';
+import { billableVisitWhere, money } from '../common/report-helpers';
 
 @Injectable()
 export class DashboardService {
@@ -30,7 +34,7 @@ export class DashboardService {
   private getDateRange(periodType: string, fromStr?: string, toStr?: string) {
     const now = new Date();
     let from = new Date();
-    const to = now;
+    let to = now;
 
     switch (periodType) {
       case 'today':
@@ -46,19 +50,37 @@ export class DashboardService {
         from.setFullYear(now.getFullYear() - 1);
         break;
       case 'custom':
-        from = fromStr ? new Date(fromStr) : from;
+        // Mahalliy (Asia/Tashkent) kun chegaralari: from → 00:00, to → 23:59:59.999
+        from = fromStr ? startOfDay(fromStr) : startOfDay(now);
+        to = toStr ? endOfDay(toStr) : now;
+        if (from > to) {
+          throw new BadRequestException('RPT_001');
+        }
         break;
     }
 
     return { from, to };
   }
 
+  /** Visit modeliga qo'llanadigan filtr (Doctor faqat o'z tashriflarini ko'radi) */
   private getRoleFilters(userId: number, role: string) {
-    const filters: any = {};
-    if (role === 'Doctor') {
+    const filters: { doctor_id?: number } = {};
+    if (role === 'Doctor' && userId) {
       filters.doctor_id = userId;
     }
     return filters;
+  }
+
+  /** Payment modelida doctor_id yo'q — visit orqali filtrlash */
+  private paymentFilter(filters: { doctor_id?: number }) {
+    return filters.doctor_id ? { visit: { doctor_id: filters.doctor_id } } : {};
+  }
+
+  /** Client modelida doctor_id yo'q — shu doktorga tashrif buyurganlar */
+  private clientFilter(filters: { doctor_id?: number }) {
+    return filters.doctor_id
+      ? { visits: { some: { doctor_id: filters.doctor_id, deleted_at: null } } }
+      : {};
   }
 
   private async calculateKPIs(from: Date, to: Date, filters: any) {
@@ -70,13 +92,14 @@ export class DashboardService {
       this.getDebtStats(from, to, filters),
     ]);
 
-    const averageCheck = visitStats.totalVisits > 0
-      ? Math.round((visitStats.totalRevenue / visitStats.totalVisits) * 100) / 100
+    const averageCheck = visitStats.billableVisits > 0
+      ? Math.round((visitStats.totalRevenue / visitStats.billableVisits) * 100) / 100
       : 0;
 
     const retentionRate = await this.calculateRetentionRate(from, to, filters);
+    // Hozir band xonalar / jami faol xonalar (≤ 100%)
     const occupancyRate = roomStats.totalRooms > 0
-      ? Math.round((roomStats.occupiedRooms / roomStats.totalRooms) * 100 * 10) / 10
+      ? Math.min(Math.round((roomStats.occupiedRooms / roomStats.totalRooms) * 100 * 10) / 10, 100)
       : 0;
 
     const debtRate = visitStats.totalRevenue > 0
@@ -112,17 +135,20 @@ export class DashboardService {
       .filter((v) => v.status === 'COMPLETED' || v.status === 'DONE')
       .reduce((sum, v) => sum + v._count.id, 0);
 
-    const totalRevenue = (await this.prisma.visit.aggregate({
-      where: { visit_date: { gte: from, lt: to }, deleted_at: null, ...filters },
+    // Hisobga olinadigan visitlar (CANCELLED/NO_SHOW emas) summasi
+    const billable = await this.prisma.visit.aggregate({
+      where: billableVisitWhere({ visit_date: { gte: from, lt: to }, ...filters }),
       _sum: { total_amount: true },
-    }))._sum.total_amount?.toNumber() || 0;
+      _count: { id: true },
+    });
+    const totalRevenue = billable._sum.total_amount?.toNumber() || 0;
 
-    return { totalVisits, completedVisits, totalRevenue };
+    return { totalVisits, completedVisits, totalRevenue, billableVisits: billable._count.id };
   }
 
   private async getPaymentStats(from: Date, to: Date, filters: any) {
     const totalRevenue = (await this.prisma.payment.aggregate({
-      where: { payment_date: { gte: from, lt: to }, payment_type: 'INCOME', deleted_at: null, ...filters },
+      where: { payment_date: { gte: from, lt: to }, payment_type: 'INCOME', deleted_at: null, ...this.paymentFilter(filters) },
       _sum: { amount: true },
     }))._sum.amount?.toNumber() || 0;
 
@@ -132,7 +158,7 @@ export class DashboardService {
   private async getClientStats(from: Date, to: Date, filters: any) {
     const totalClients = await this.prisma.client.count({ where: { deleted_at: null, status: 'ACTIVE' } });
     const newClients = await this.prisma.client.count({
-      where: { created_at: { gte: from, lt: to }, deleted_at: null, ...filters },
+      where: { created_at: { gte: from, lt: to }, deleted_at: null, ...this.clientFilter(filters) },
     });
 
     const activeDoctors = await this.prisma.user.count({
@@ -143,17 +169,36 @@ export class DashboardService {
   }
 
   private async getRoomStats(from: Date, to: Date, filters: any) {
-    const totalRooms = await this.prisma.room.count({ where: { record_status: 'ACTIVE', deleted_at: null } });
-    const occupiedRooms = await this.prisma.visitRoom.count({
-      where: { created_at: { gte: from, lt: to }, deleted_at: null },
-    });
+    const activeRoomWhere = { record_status: 'ACTIVE' as const, deleted_at: null };
+    const totalRooms = await this.prisma.room.count({ where: activeRoomWhere });
+
+    // Hozir band xonalar: status = OCCUPIED yoki faol (ASSIGNED/IN_USE) VisitRoom'i bor — noyob room_id
+    const [occupiedByStatus, activeVisitRooms] = await Promise.all([
+      this.prisma.room.findMany({
+        where: { ...activeRoomWhere, status: 'OCCUPIED' },
+        select: { id: true },
+      }),
+      this.prisma.visitRoom.findMany({
+        where: {
+          status: { in: ['ASSIGNED', 'IN_USE'] },
+          deleted_at: null,
+          room: activeRoomWhere,
+          visit: { deleted_at: null },
+        },
+        select: { room_id: true },
+        distinct: ['room_id'],
+      }),
+    ]);
+    const occupied = new Set<number>(occupiedByStatus.map((r) => r.id));
+    activeVisitRooms.forEach((vr) => vr.room_id != null && occupied.add(vr.room_id));
+    const occupiedRooms = Math.min(occupied.size, totalRooms);
 
     return { totalRooms, occupiedRooms };
   }
 
   private async getDebtStats(from: Date, to: Date, filters: any) {
     const totalDebt = (await this.prisma.visit.aggregate({
-      where: { visit_date: { gte: from, lt: to }, deleted_at: null, debt_amount: { gt: 0 }, ...filters },
+      where: billableVisitWhere({ visit_date: { gte: from, lt: to }, debt_amount: { gt: 0 }, ...filters }),
       _sum: { debt_amount: true },
     }))._sum.debt_amount?.toNumber() || 0;
 
@@ -165,19 +210,21 @@ export class DashboardService {
     previousFrom.setDate(previousFrom.getDate() - 30);
 
     const previousClients = await this.prisma.client.findMany({
-      where: { created_at: { gte: previousFrom, lt: from }, deleted_at: null, ...filters },
+      where: { created_at: { gte: previousFrom, lt: from }, deleted_at: null, ...this.clientFilter(filters) },
       select: { id: true },
     });
 
-    const returnedClients = await this.prisma.visit.count({
+    // Qaytgan mijozlar soni — tashriflar emas, alohida mijozlar
+    const returned = await this.prisma.visit.groupBy({
+      by: ['client_id'],
       where: {
         visit_date: { gte: from, lt: to },
         client_id: { in: previousClients.map((c) => c.id) },
         deleted_at: null,
         ...filters,
       },
-      // distinct: ['client_id'],
     });
+    const returnedClients = returned.length;
 
     return previousClients.length > 0
       ? Math.round((returnedClients / previousClients.length) * 100 * 10) / 10
@@ -185,28 +232,49 @@ export class DashboardService {
   }
 
   private async calculateCharts(from: Date, to: Date, filters: any) {
-    const visitTrend = await this.prisma.visit.groupBy({
-      by: ['visit_date'],
-      _count: { id: true },
-      _sum: { total_amount: true },
+    // Trend: mahalliy kun bo'yicha guruhlash (visit_date timestamp bo'yicha emas)
+    const trendVisits = await this.prisma.visit.findMany({
       where: { visit_date: { gte: from, lt: to }, deleted_at: null, ...filters },
-      orderBy: { visit_date: 'asc' },
+      select: { visit_date: true, total_amount: true, status: true },
     });
+    const trendMap = new Map<string, { count: number; revenue: Prisma.Decimal }>();
+    for (const v of trendVisits) {
+      const day = toLocalDateString(v.visit_date);
+      const item = trendMap.get(day) ?? { count: 0, revenue: new Prisma.Decimal(0) };
+      item.count += 1;
+      if (!NON_BILLABLE_STATUSES.includes(v.status)) {
+        item.revenue = item.revenue.plus(v.total_amount);
+      }
+      trendMap.set(day, item);
+    }
+    const visitTrend = [...trendMap.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([date, v]) => ({ date, count: v.count, revenue: money(v.revenue) }));
 
+    // Xizmatlar taqsimoti: o'chirilgan va CANCELLED/NO_SHOW visitlar chiqarib tashlanadi
     const serviceDistribution = await this.prisma.visitService.groupBy({
       by: ['service_id'],
       _count: { id: true },
       _sum: { total: true },
-      where: { created_at: { gte: from, lt: to }, deleted_at: null },
+      where: {
+        created_at: { gte: from, lt: to },
+        deleted_at: null,
+        service_id: { not: null },
+        visit: billableVisitWhere({ ...filters }),
+      },
     });
 
+    const topServices = serviceDistribution
+      .sort(
+        (a, b) =>
+          b._count.id - a._count.id ||
+          (b._sum.total?.toNumber() || 0) - (a._sum.total?.toNumber() || 0),
+      )
+      .slice(0, 10);
+
     return {
-      visitTrend: visitTrend.map((v) => ({
-        date: v.visit_date,
-        count: v._count.id,
-        revenue: v._sum.total_amount?.toNumber() || 0,
-      })),
-      serviceDistribution: serviceDistribution.slice(0, 10).map((s) => ({
+      visitTrend,
+      serviceDistribution: topServices.map((s) => ({
         serviceId: s.service_id!,
         count: s._count.id,
         revenue: s._sum.total?.toNumber() || 0,
@@ -225,9 +293,8 @@ export class DashboardService {
 
     const debtClients = await this.prisma.client.count({
       where: {
-        visits: { some: { debt_amount: { gt: 0 }, deleted_at: null } },
+        visits: { some: billableVisitWhere({ debt_amount: { gt: 0 }, ...filters }) },
         deleted_at: null,
-        ...filters,
       },
     });
 
@@ -273,7 +340,7 @@ export class DashboardService {
     ];
     alertsSheet.addRows([
       { alert: 'Rejalashtirilgan Visitlar', count: metrics.alerts.scheduledVisits },
-      { alert: 'Qarzдор Mijozlar', count: metrics.alerts.debtClients },
+      { alert: 'Qarzdor Mijozlar', count: metrics.alerts.debtClients },
       { alert: 'Bo\'sh Xonalar', count: metrics.alerts.availableRooms },
       { alert: 'Tugallanmagan To\'lovlar', count: metrics.alerts.pendingPayments },
     ]);

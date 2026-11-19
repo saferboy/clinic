@@ -1,9 +1,17 @@
-import { Injectable, ForbiddenException, NotFoundException } from '@nestjs/common';
+import { Injectable, ForbiddenException, NotFoundException, Logger } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import * as ExcelJS from 'exceljs';
+import { NON_BILLABLE_STATUSES } from '../../../common/finance/visit-finance';
+import { computeCommissions, money } from '../common/report-helpers';
+
+/** Visitlarda doctor_id sifatida ishlatilishi mumkin bo'lgan rollar */
+const DOCTOR_ROLES = ['Doctor', 'Nurse'];
 
 @Injectable()
 export class DoctorPerformanceService {
+  private readonly logger = new Logger(DoctorPerformanceService.name);
+
   constructor(private readonly prisma: PrismaService) {}
 
   async getDoctorPerformance(
@@ -13,7 +21,7 @@ export class DoctorPerformanceService {
     currentUserId: number,
     currentUserRole: string,
   ) {
-    if (currentUserRole !== 'Admin' && currentUserRole !== 'Accountant' && currentUserId !== doctorId) {
+    if (!['SuperAdmin', 'Admin', 'Accountant'].includes(currentUserRole) && currentUserId !== doctorId) {
       throw new ForbiddenException('DR_001');
     }
 
@@ -22,7 +30,8 @@ export class DoctorPerformanceService {
       include: { role: true },
     });
 
-    if (!doctor || doctor.deleted_at || doctor.role?.name !== 'Doctor') {
+    // Visitlarda Nurse ham shifokor (doctor_id) sifatida biriktirilishi mumkin
+    if (!doctor || doctor.deleted_at || !DOCTOR_ROLES.includes(doctor.role?.name ?? '')) {
       throw new NotFoundException('DR_002');
     }
 
@@ -34,14 +43,16 @@ export class DoctorPerformanceService {
       },
       include: {
         client: { select: { id: true, created_at: true } },
-        visit_services: { include: { service: true } },
+        visit_services: { where: { deleted_at: null } },
       },
     });
 
-    const basicMetrics = await this.calculateBasicMetrics(visits, doctorId, startDate, endDate);
-    const financialMetrics = await this.calculateFinancialMetrics(visits, doctorId, startDate, endDate);
-    const serviceMetrics = await this.calculateServiceMetrics(visits);
-    const timeMetrics = await this.calculateTimeMetrics(visits);
+    const [basicMetrics, financialMetrics, timeMetrics] = await Promise.all([
+      this.calculateBasicMetrics(visits, doctorId, startDate, endDate),
+      this.calculateFinancialMetrics(visits, doctorId, startDate, endDate),
+      this.calculateTimeMetrics(visits),
+    ]);
+    const serviceMetrics = await this.calculateServiceMetrics(visits, financialMetrics.commissionByService);
     const visitStatusMetrics = this.calculateVisitStatusMetrics(visits);
 
     return {
@@ -49,7 +60,12 @@ export class DoctorPerformanceService {
       doctorName: doctor.full_name,
       period: { from: startDate, to: endDate },
       basicMetrics,
-      financialMetrics,
+      financialMetrics: {
+        totalRevenue: financialMetrics.totalRevenue,
+        commission: financialMetrics.commission,
+        averageCheck: financialMetrics.averageCheck,
+        averageCommission: financialMetrics.averageCommission,
+      },
       serviceMetrics,
       timeMetrics,
       visitStatusMetrics,
@@ -62,53 +78,65 @@ export class DoctorPerformanceService {
     const cancelledVisits = visits.filter((v) => v.status === 'CANCELLED').length;
     const noShowVisits = visits.filter((v) => v.status === 'NO_SHOW').length;
 
-    const uniquePatients = new Set(visits.map((v) => v.client_id));
+    // Davrdagi noyob mijozlar (visitlar soni emas)
+    const uniquePatients = new Set<number>(
+      visits.map((v) => v.client_id).filter((id: number | null): id is number => id != null),
+    );
     const totalPatients = uniquePatients.size;
 
-    const newPatients = await this.prisma.visit.count({
-      where: {
-        doctor_id: doctorId,
-        client_id: { in: Array.from(uniquePatients) },
-        visit_date: { lt: startDate },
-        deleted_at: null,
-      },
-      // distinct: ['client_id'],
-    });
+    // "Qaytgan" = shu shifokorda davr boshlanishidan oldin kamida bitta o'chirilmagan visiti bor mijoz.
+    // "Yangi" = qolganlari (shu shifokorga birinchi marta kelganlar). Har doim 0 ≤ returning ≤ total.
+    const priorRows = uniquePatients.size
+      ? await this.prisma.visit.findMany({
+          where: {
+            doctor_id: doctorId,
+            client_id: { in: Array.from(uniquePatients) },
+            visit_date: { lt: startDate },
+            deleted_at: null,
+          },
+          select: { client_id: true },
+          distinct: ['client_id'],
+        })
+      : [];
 
-    const returningPatients = totalPatients - newPatients;
+    const returningPatients = priorRows.length;
+    const newPatients = totalPatients - returningPatients;
 
     return { totalVisits, completedVisits, cancelledVisits, noShowVisits, totalPatients, newPatients, returningPatients };
   }
 
   private async calculateFinancialMetrics(visits: any[], doctorId: number, startDate: Date, endDate: Date) {
-    const totalRevenue = visits.reduce((sum, v) => sum + v.total_amount.toNumber(), 0);
-    let commission = 0;
+    // Faqat hisobga olinadigan visitlar (CANCELLED/NO_SHOW emas)
+    const billable = visits.filter((v) => !NON_BILLABLE_STATUSES.includes(v.status));
+    const revenueDec = billable.reduce(
+      (sum: Prisma.Decimal, v) => sum.plus(v.total_amount),
+      new Prisma.Decimal(0),
+    );
 
-    for (const visit of visits) {
-      for (const vs of visit.visit_services) {
-        const serviceUser = await this.prisma.serviceUser.findFirst({
-          where: { service_id: vs.service_id, user_id: doctorId, status: 'ACTIVE', deleted_at: null },
-        });
+    const commissions = await computeCommissions(this.prisma, {
+      doctor_id: doctorId,
+      visit_date: { gte: startDate, lt: endDate },
+    });
+    const commissionDec = commissions.byDoctor.get(doctorId) ?? new Prisma.Decimal(0);
 
-        if (serviceUser) {
-          if (serviceUser.type === 'FIXED') {
-            commission += serviceUser.value.toNumber() * vs.quantity;
-          } else if (serviceUser.type === 'PERCENT') {
-            commission += vs.service.price.toNumber() * (serviceUser.value.toNumber() / 100) * vs.quantity;
-          }
-        }
-      }
+    const totalRevenue = money(revenueDec);
+    const commission = money(commissionDec);
+    const averageCheck = billable.length > 0 ? money(revenueDec.dividedBy(billable.length)) : 0;
+    const averageCommission = billable.length > 0 ? money(commissionDec.dividedBy(billable.length)) : 0;
+
+    const commissionByService = new Map<number, number>();
+    for (const [key, val] of commissions.byDoctorService) {
+      const [, serviceId] = key.split(':');
+      commissionByService.set(Number(serviceId), money(val));
     }
 
-    const averageCheck = visits.length > 0 ? Math.round((totalRevenue / visits.length) * 100) / 100 : 0;
-    const averageCommission = visits.length > 0 ? Math.round((commission / visits.length) * 100) / 100 : 0;
-
-    return { totalRevenue, commission, averageCheck, averageCommission };
+    return { totalRevenue, commission, averageCheck, averageCommission, commissionByService };
   }
 
-  private async calculateServiceMetrics(visits: any[]) {
+  private async calculateServiceMetrics(visits: any[], commissionByService: Map<number, number>) {
     const serviceStats = new Map();
     for (const visit of visits) {
+      if (NON_BILLABLE_STATUSES.includes(visit.status)) continue;
       for (const vs of visit.visit_services) {
         if (!serviceStats.has(vs.service_id)) {
           serviceStats.set(vs.service_id, { count: 0, revenue: 0 });
@@ -133,13 +161,18 @@ export class DoctorPerformanceService {
             serviceId,
             serviceName: service?.name || 'Noma\'lum',
             count: stat.count,
-            revenue: stat.revenue,
-            commission: 0,
+            revenue: Math.round(stat.revenue * 100) / 100,
+            commission: commissionByService.get(serviceId) ?? 0,
           };
         }),
     );
 
-    return { totalServices: visits.reduce((sum, v) => sum + v.visit_services.length, 0), topServices };
+    return {
+      totalServices: visits
+        .filter((v) => !NON_BILLABLE_STATUSES.includes(v.status))
+        .reduce((sum, v) => sum + v.visit_services.length, 0),
+      topServices,
+    };
   }
 
   private async calculateTimeMetrics(visits: any[]) {
@@ -201,7 +234,8 @@ export class DoctorPerformanceService {
         })
       : [];
 
-    const rankings = await Promise.all(
+    // Bitta shifokor xatosi (masalan, roli o'zgargan) butun reytingni yiqitmasligi uchun allSettled
+    const settled = await Promise.allSettled(
       doctors.map(async (doctor) => {
         const performance = await this.getDoctorPerformance(doctor.id, startDate, endDate, doctor.id, 'Admin');
         const score = this.calculateDoctorScore(performance);
@@ -217,6 +251,16 @@ export class DoctorPerformanceService {
         };
       }),
     );
+
+    const rankings = settled
+      .filter((r): r is PromiseFulfilledResult<any> => {
+        if (r.status === 'rejected') {
+          this.logger.warn(`Doctor ranking: shifokor o'tkazib yuborildi — ${r.reason?.message ?? r.reason}`);
+          return false;
+        }
+        return true;
+      })
+      .map((r) => r.value);
 
     rankings.sort((a, b) => b.score - a.score);
 
@@ -236,8 +280,14 @@ export class DoctorPerformanceService {
     return Math.round(visitScore * weights.visits + revenueScore * weights.revenue + completionScore * weights.completion + efficiencyScore * weights.efficiency) * 10 / 10;
   }
 
-  async exportDoctorPerformance(dto: any): Promise<Buffer> {
-    const performance = await this.getDoctorPerformance(dto.doctorId, new Date(dto.start_date + 'T00:00:00'), new Date(dto.end_date + 'T23:59:59.999'), 1, 'Admin');
+  async exportDoctorPerformance(dto: any, currentUserId: number, currentUserRole: string): Promise<Buffer> {
+    const performance = await this.getDoctorPerformance(
+      Number(dto.doctorId),
+      new Date(dto.start_date + 'T00:00:00'),
+      new Date(dto.end_date + 'T23:59:59.999'),
+      currentUserId,
+      currentUserRole,
+    );
     return this.generateExcel(performance);
   }
 

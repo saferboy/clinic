@@ -3,6 +3,13 @@ import { PrismaService } from '../../../prisma/prisma.service';
 import { GetMonthlyReportDto } from './dto/get-monthly-report.dto';
 import { ExportMonthlyReportDto } from './dto/export-monthly-report.dto';
 import * as ExcelJS from 'exceljs';
+import { NON_BILLABLE_STATUSES } from '../../../common/finance/visit-finance';
+import {
+  billableVisitWhere,
+  computeCommissions,
+  computeRoomUsage,
+  money,
+} from '../common/report-helpers';
 
 /**
  * Oylik hisobot interfeyslari
@@ -226,7 +233,7 @@ export class MonthlyReportService {
       switch (item.status) {
         case 'COMPLETED':
         case 'DONE':
-          stats.completedVisits = item._count.id;
+          stats.completedVisits += item._count.id;
           break;
         case 'SCHEDULED':
           stats.scheduledVisits = item._count.id;
@@ -340,18 +347,22 @@ export class MonthlyReportService {
       },
     });
 
+    const doctorIds = doctorVisits.map((item) => item.doctor_id!);
+    const [doctors, commissions] = await Promise.all([
+      this.prisma.user.findMany({
+        where: { id: { in: doctorIds } },
+        select: { id: true, full_name: true },
+      }),
+      computeCommissions(this.prisma, {
+        visit_date: { gte: startDate, lt: endDate },
+      }),
+    ]);
+    const doctorMap = new Map(doctors.map((d) => [d.id, d]));
+
     const stats = await Promise.all(
       doctorVisits.map(async (item) => {
-        const doctor = await this.prisma.user.findUnique({
-          where: { id: item.doctor_id! },
-          select: { id: true, full_name: true },
-        });
-
-        const commission = await this.calculateDoctorCommission(
-          item.doctor_id!,
-          startDate,
-          endDate,
-        );
+        const doctor = doctorMap.get(item.doctor_id!);
+        const commission = money(commissions.byDoctor.get(item.doctor_id!));
 
         const averagePerVisit =
           item._count.id > 0
@@ -376,99 +387,28 @@ export class MonthlyReportService {
     return stats.sort((a, b) => b.visitCount - a.visitCount);
   }
 
-  private async calculateDoctorCommission(
-    doctorId: number,
-    startDate: Date,
-    endDate: Date,
-  ): Promise<number> {
-    const visitServices = await this.prisma.visitService.findMany({
-      where: {
-        visit: {
-          doctor_id: doctorId,
-          visit_date: { gte: startDate, lt: endDate },
-          deleted_at: null,
-        },
-        deleted_at: null,
-      },
-      include: { service: true },
-    });
-
-    let totalCommission = 0;
-
-    for (const vs of visitServices) {
-      const serviceUser = await this.prisma.serviceUser.findFirst({
-        where: {
-          service_id: vs.service_id,
-          user_id: doctorId,
-          status: 'ACTIVE',
-          deleted_at: null,
-        },
-      });
-
-      if (serviceUser) {
-        if (serviceUser.type === 'FIXED') {
-          totalCommission += serviceUser.value.toNumber() * vs.quantity;
-        } else if (serviceUser.type === 'PERCENT') {
-          totalCommission +=
-            (vs.service?.price.toNumber() || 0) *
-            (serviceUser.value.toNumber() / 100) *
-            vs.quantity;
-        }
-      }
-    }
-
-    return totalCommission;
-  }
-
   /**
-   * Xona bandligi
+   * Xona bandligi — VisitRoom started_at/ended_at bo'yicha (oy chegarasiga qirqilgan).
+   * occupancyRate = band daqiqalar / oy daqiqalari × 100
    */
   private async getMonthlyRoomOccupancyStats(
     startDate: Date,
     endDate: Date,
-    daysInMonth: number,
+    _daysInMonth: number,
   ): Promise<RoomOccupancyStats> {
-    const totalRooms = await this.prisma.room.count({
-      where: { record_status: 'ACTIVE', deleted_at: null },
-    });
-
-    const roomUsage = await this.prisma.visitRoom.groupBy({
-      by: ['room_id'],
-      _count: { id: true },
-      where: {
-        created_at: { gte: startDate, lt: endDate },
-        deleted_at: null,
-      },
-    });
-
-    const totalUsage = roomUsage.reduce((sum, item) => sum + item._count.id, 0);
-    const averageOccupancyRate =
-      totalRooms > 0
-        ? Math.round((totalUsage / (totalRooms * daysInMonth)) * 100 * 10) / 10
-        : 0;
-
-    const roomUsageDetails = await Promise.all(
-      roomUsage.map(async (item) => {
-        const room = await this.prisma.room.findUnique({
-          where: { id: item.room_id! },
-          select: { id: true, name: true },
-        });
-
-        return {
-          roomId: item.room_id!,
-          roomName: room?.name || 'Noma\'lum',
-          usageCount: item._count.id,
-          totalMinutes: 0,
-          occupancyRate: 0,
-        };
-      }),
-    );
+    const usage = await computeRoomUsage(this.prisma, startDate, endDate);
 
     return {
-      totalRooms,
-      totalUsage,
-      averageOccupancyRate,
-      roomUsage: roomUsageDetails.sort((a, b) => b.usageCount - a.usageCount),
+      totalRooms: usage.totalRooms,
+      totalUsage: usage.totalUsage,
+      averageOccupancyRate: usage.averageOccupancyRate,
+      roomUsage: usage.rooms.map((r) => ({
+        roomId: r.roomId,
+        roomName: r.roomName,
+        usageCount: r.usageCount,
+        totalMinutes: r.totalMinutes,
+        occupancyRate: r.occupancyRate,
+      })),
     };
   }
 
@@ -558,10 +498,17 @@ export class MonthlyReportService {
     startDate: Date,
     endDate: Date,
   ): Promise<number> {
-    const previousMonthStart = new Date(startDate);
-    previousMonthStart.setMonth(previousMonthStart.getMonth() - 1);
-    const previousMonthEnd = new Date(startDate);
-    previousMonthEnd.setDate(0);
+    // O'tgan oy: [o'tgan oy 1-kuni 00:00, joriy oy 1-kuni 00:00) — oxirgi kun ham kiradi
+    const previousMonthStart = new Date(
+      startDate.getFullYear(),
+      startDate.getMonth() - 1,
+      1,
+    );
+    const previousMonthEnd = new Date(
+      startDate.getFullYear(),
+      startDate.getMonth(),
+      1,
+    );
 
     const previousClients = await this.prisma.client.findMany({
       where: {
@@ -571,18 +518,21 @@ export class MonthlyReportService {
       select: { id: true },
     });
 
-    const returnedClients = await this.prisma.visit.count({
+    if (previousClients.length === 0) return 0;
+
+    // Shu oyda qaytib kelgan noyob mijozlar (visitlar soni emas)
+    const returned = await this.prisma.visit.findMany({
       where: {
-        visit_date: { gte: startDate, lt: endDate },
+        visit_date: { gte: startDate, lte: endDate },
         client_id: { in: previousClients.map((c) => c.id) },
         deleted_at: null,
+        status: { notIn: NON_BILLABLE_STATUSES },
       },
-      // distinct: ['client_id'],
+      select: { client_id: true },
+      distinct: ['client_id'],
     });
 
-    return previousClients.length > 0
-      ? Math.round((returnedClients / previousClients.length) * 100 * 10) / 10
-      : 0;
+    return Math.round((returned.length / previousClients.length) * 100 * 10) / 10;
   }
 
   /**
@@ -599,6 +549,8 @@ export class MonthlyReportService {
       where: {
         created_at: { gte: startDate, lt: endDate },
         deleted_at: null,
+        service_id: { not: null },
+        visit: billableVisitWhere(),
       },
     });
 
@@ -650,20 +602,18 @@ export class MonthlyReportService {
     endDate: Date,
   ): Promise<DebtStats> {
     const debtStats = await this.prisma.visit.aggregate({
-      where: {
+      where: billableVisitWhere({
         visit_date: { gte: startDate, lt: endDate },
-        deleted_at: null,
         debt_amount: { gt: 0 },
-      },
+      }),
       _sum: { debt_amount: true },
       _count: { id: true },
     });
 
     const totalAmount = await this.prisma.visit.aggregate({
-      where: {
+      where: billableVisitWhere({
         visit_date: { gte: startDate, lt: endDate },
-        deleted_at: null,
-      },
+      }),
       _sum: { total_amount: true },
     });
 
@@ -695,11 +645,10 @@ export class MonthlyReportService {
     endDate: Date,
   ): Promise<DebtorStats[]> {
     const debtVisits = await this.prisma.visit.findMany({
-      where: {
+      where: billableVisitWhere({
         visit_date: { gte: startDate, lt: endDate },
-        deleted_at: null,
         debt_amount: { gt: 0 },
-      },
+      }),
       include: {
         client: { select: { id: true, full_name: true, phone: true } },
       },
@@ -758,11 +707,11 @@ export class MonthlyReportService {
     endDate: Date,
   ): Promise<DebtAgeStats[]> {
     const debtVisits = await this.prisma.visit.findMany({
-      where: {
+      where: billableVisitWhere({
         visit_date: { gte: startDate, lt: endDate },
-        deleted_at: null,
         debt_amount: { gt: 0 },
-      },
+      }),
+      select: { visit_date: true, debt_amount: true },
     });
 
     const now = new Date();
@@ -800,11 +749,11 @@ export class MonthlyReportService {
 
   private async calculateOverdueDebt(endDate: Date): Promise<number> {
     const debtVisits = await this.prisma.visit.findMany({
-      where: {
+      where: billableVisitWhere({
         visit_date: { lte: endDate },
-        deleted_at: null,
         debt_amount: { gt: 0 },
-      },
+      }),
+      select: { visit_date: true, debt_amount: true },
     });
 
     const now = new Date();

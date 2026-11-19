@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { GetServiceReportDto, GetServiceRankingDto } from './dto/get-service-report.dto';
 import * as ExcelJS from 'exceljs';
+import { billableVisitWhere } from '../common/report-helpers';
 
 @Injectable()
 export class ServiceReportService {
@@ -15,6 +16,8 @@ export class ServiceReportService {
       where: {
         created_at: { gte: startDate, lt: endDate },
         deleted_at: null,
+        // O'chirilgan va CANCELLED/NO_SHOW visitlar xizmatlari hisobga olinmaydi
+        visit: billableVisitWhere(),
       },
       include: {
         service: { include: { department: { select: { id: true, name: true } } } },
@@ -59,8 +62,8 @@ export class ServiceReportService {
         serviceStats.set(vs.service_id, {
           count: 0,
           revenue: 0,
-          serviceName: vs.service.name,
-          departmentName: vs.service.department?.name || 'Noma\'lum',
+          serviceName: vs.service?.name || 'Noma\'lum',
+          departmentName: vs.service?.department?.name || 'Noma\'lum',
         });
       }
       const stat = serviceStats.get(vs.service_id);
@@ -87,13 +90,13 @@ export class ServiceReportService {
   private async getByDepartment(visitServices: any[]) {
     const deptStats = new Map();
     for (const vs of visitServices) {
-      const deptId = vs.service.department_id;
+      const deptId = vs.service?.department_id;
       if (!deptId) continue;
       if (!deptStats.has(deptId)) {
         deptStats.set(deptId, {
           serviceCount: 0,
           revenue: 0,
-          departmentName: vs.service.department?.name || 'Noma\'lum',
+          departmentName: vs.service?.department?.name || 'Noma\'lum',
           services: new Map(),
         });
       }
@@ -118,13 +121,13 @@ export class ServiceReportService {
   private async getByDoctor(visitServices: any[]) {
     const doctorStats = new Map();
     for (const vs of visitServices) {
-      const doctorId = vs.visit.doctor_id;
+      const doctorId = vs.visit?.doctor_id;
       if (!doctorId) continue;
       if (!doctorStats.has(doctorId)) {
         doctorStats.set(doctorId, {
           serviceCount: 0,
           revenue: 0,
-          doctorName: vs.visit.doctor?.full_name || 'Noma\'lum',
+          doctorName: vs.visit?.doctor?.full_name || 'Noma\'lum',
         });
       }
       const doctor = doctorStats.get(doctorId);
@@ -154,6 +157,8 @@ export class ServiceReportService {
       where: {
         created_at: { gte: startDate, lt: endDate },
         deleted_at: null,
+        // O'chirilgan va CANCELLED/NO_SHOW visitlar xizmatlari hisobga olinmaydi
+        visit: billableVisitWhere(),
       },
       orderBy: { _sum: { total: 'desc' } },
       take: limit,

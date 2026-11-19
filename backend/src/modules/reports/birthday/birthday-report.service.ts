@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { GetBirthdayReportDto } from './dto/get-birthday-report.dto';
 
+import { toLocalDateString } from '../../../common/utils/date.util';
 @Injectable()
 export class BirthdayReportService {
   constructor(private readonly prisma: PrismaService) {}
@@ -52,7 +53,7 @@ export class BirthdayReportService {
           dateOfBirth: c.date_of_birth,
           daysUntilBirthday: daysUntil,
           turnsAge,
-          birthdayDate: thisYear.toISOString().split('T')[0],
+          birthdayDate: toLocalDateString(thisYear),
         };
       })
       .filter((c) => c.daysUntilBirthday <= daysAhead)

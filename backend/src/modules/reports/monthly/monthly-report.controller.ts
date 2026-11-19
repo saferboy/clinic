@@ -5,23 +5,22 @@ import {
   Body,
   Query,
   Res,
-  UseGuards,
 } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { Response } from 'express';
-import { JwtAuthGuard } from '../../../common/guards/jwt-auth.guard';
 import { MonthlyReportService } from './monthly-report.service';
 import { GetMonthlyReportDto } from './dto/get-monthly-report.dto';
 import { ExportMonthlyReportDto } from './dto/export-monthly-report.dto';
+import { Permissions } from '../../../common/decorators';
 
 @ApiTags('Reports - Monthly')
 @ApiBearerAuth('bearer')
-@UseGuards(JwtAuthGuard)
 @Controller('reports/monthly')
 export class MonthlyReportController {
   constructor(private readonly monthlyReportService: MonthlyReportService) {}
 
   @Get()
+  @Permissions('report:read')
   @ApiBearerAuth()
   @ApiOperation({ summary: 'Oylik hisobotni olish' })
   async getMonthlyReport(@Query() dto: GetMonthlyReportDto) {
@@ -32,6 +31,7 @@ export class MonthlyReportController {
   }
 
   @Post('export')
+  @Permissions('report:read')
   @ApiBearerAuth()
   @ApiOperation({ summary: 'Oylik hisobot export (Excel/PDF)' })
   async exportMonthlyReport(

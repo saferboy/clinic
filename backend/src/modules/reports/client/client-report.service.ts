@@ -2,7 +2,10 @@ import { Injectable, NotFoundException, ForbiddenException } from '@nestjs/commo
 import { PrismaService } from '../../../prisma/prisma.service';
 import { GetClientReportDto } from './dto/get-client-report.dto';
 import * as ExcelJS from 'exceljs';
+import { Prisma } from '@prisma/client';
+import { NON_BILLABLE_STATUSES } from '../../../common/finance/visit-finance';
 
+import { toLocalDateString } from '../../../common/utils/date.util';
 @Injectable()
 export class ClientReportService {
   constructor(private readonly prisma: PrismaService) {}
@@ -16,7 +19,7 @@ export class ClientReportService {
     currentUserRole: string,
   ) {
     // RBAC tekshiruvi
-    if (currentUserRole !== 'Admin' && currentUserRole !== 'Accountant') {
+    if (!['SuperAdmin', 'Admin', 'Accountant'].includes(currentUserRole)) {
       if (currentUserRole === 'Doctor') {
         const hasVisit = await this.prisma.visit.findFirst({
           where: {
@@ -123,8 +126,13 @@ export class ClientReportService {
   }
 
   private async calculateFinancialStats(clientId: number) {
+    // CANCELLED/NO_SHOW visitlar summasi hisobga olinmaydi (ularning to'lovi avansga aylanadi)
     const visitStats = await this.prisma.visit.aggregate({
-      where: { client_id: clientId, deleted_at: null },
+      where: {
+        client_id: clientId,
+        deleted_at: null,
+        status: { notIn: NON_BILLABLE_STATUSES },
+      },
       _sum: { total_amount: true, paid_amount: true, debt_amount: true },
       _count: { id: true },
     });
@@ -141,9 +149,9 @@ export class ClientReportService {
     });
 
     const totalSpent = visitStats._sum.total_amount?.toNumber() || 0;
-    const totalPaid =
-      (visitStats._sum.paid_amount?.toNumber() || 0) +
-      (paymentStats._sum.amount?.toNumber() || 0);
+    // visit.paid_amount allaqachon shu visitga tegishli to'lovlarni (Payment + ClientPaid) o'z ichiga oladi —
+    // Payment yig'indisini qayta qo'shish ikki marta hisoblashga olib kelardi.
+    const totalPaid = visitStats._sum.paid_amount?.toNumber() || 0;
     const totalDebt = visitStats._sum.debt_amount?.toNumber() || 0;
     const totalPrepaid = prepaidStats._sum.amount?.toNumber() || 0;
     const averageCheck =
@@ -279,23 +287,30 @@ export class ClientReportService {
    * Mijozlar ro'yxati
    */
   async getClientListReport(dto: GetClientReportDto) {
-    const startDate = new Date((dto.start_date || new Date().toISOString().split('T')[0]) + 'T00:00:00');
-    const endDate = new Date((dto.end_date || new Date().toISOString().split('T')[0]) + 'T23:59:59.999');
+    const startDate = new Date((dto.start_date || toLocalDateString()) + 'T00:00:00');
+    const endDate = new Date((dto.end_date || toLocalDateString()) + 'T23:59:59.999');
     const page = dto.page || 1;
     const limit = dto.limit || 20;
 
-    const clients = await this.prisma.client.findMany({
-      where: {
-        deleted_at: null,
-        created_at: { gte: startDate, lt: endDate },
-        ...(dto.group_id && { group_id: dto.group_id }),
-        ...(dto.source_id && { source_id: dto.source_id }),
-        ...(dto.has_debt && {
-          visits: {
-            some: { debt_amount: { gt: 0 }, deleted_at: null },
+    // Ro'yxat va count uchun bir xil filtr
+    const where: Prisma.ClientWhereInput = {
+      deleted_at: null,
+      created_at: { gte: startDate, lt: endDate },
+      ...(dto.group_id && { group_id: dto.group_id }),
+      ...(dto.source_id && { source_id: dto.source_id }),
+      ...(dto.has_debt && {
+        visits: {
+          some: {
+            debt_amount: { gt: 0 },
+            deleted_at: null,
+            status: { notIn: NON_BILLABLE_STATUSES },
           },
-        }),
-      },
+        },
+      }),
+    };
+
+    const clients = await this.prisma.client.findMany({
+      where,
       include: {
         group: { select: { id: true, name: true } },
         source: { select: { id: true, name: true } },
@@ -317,9 +332,7 @@ export class ClientReportService {
       take: limit,
     });
 
-    const totalClients = await this.prisma.client.count({
-      where: { deleted_at: null, created_at: { gte: startDate, lt: endDate } },
-    });
+    const totalClients = await this.prisma.client.count({ where });
 
     return {
       period: { from: startDate, to: endDate },

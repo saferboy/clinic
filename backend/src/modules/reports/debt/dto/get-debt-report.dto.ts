@@ -1,4 +1,4 @@
-import { IsDateString, IsNotEmpty, IsOptional, IsInt, Min, IsEnum, Max } from 'class-validator';
+import { IsDateString, IsNotEmpty, IsOptional, IsInt, Min, IsEnum, Max, IsString, MaxLength, IsNumber } from 'class-validator';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 
@@ -102,12 +102,14 @@ export class GetDebtClientsDto {
   sort_order?: string;
 }
 
+/** Prisma `DebtFollowupType` enumi bilan bir xil */
 export enum FollowupType {
   SMS = 'SMS',
   CALL = 'CALL',
   EMAIL = 'EMAIL',
   VISIT = 'VISIT',
   LEGAL = 'LEGAL',
+  OTHER = 'OTHER',
 }
 
 export class CreateFollowupDto {
@@ -125,6 +127,8 @@ export class CreateFollowupDto {
     example: 'Qarzdorlik bo\'yicha eslatma',
   })
   @IsOptional()
+  @IsString()
+  @MaxLength(2000)
   description?: string;
 
   @ApiPropertyOptional({
@@ -133,7 +137,7 @@ export class CreateFollowupDto {
     minimum: 0,
   })
   @IsOptional()
-  @IsInt()
+  @IsNumber({ maxDecimalPlaces: 2 })
   @Min(0)
   @Type(() => Number)
   promisedAmount?: number;
@@ -153,6 +157,28 @@ export class CreateFollowupDto {
   @IsOptional()
   @IsDateString()
   followupDate?: string;
+}
+
+export class GetFollowupsDto {
+  @ApiPropertyOptional({ description: 'Sahifa raqami', example: 1, minimum: 1 })
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Type(() => Number)
+  page?: number;
+
+  @ApiPropertyOptional({ description: 'Limit (1-100)', example: 20, minimum: 1, maximum: 100 })
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(100)
+  @Type(() => Number)
+  limit?: number;
+
+  @ApiPropertyOptional({ description: 'Follow-up turi', enum: FollowupType })
+  @IsOptional()
+  @IsEnum(FollowupType)
+  type?: FollowupType;
 }
 
 export class ExportDebtReportDto {

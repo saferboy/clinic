@@ -6,40 +6,40 @@ import {
   Param,
   ParseIntPipe,
   Res,
-  Headers,
-  UseGuards,
+  Request,
 } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { Response } from 'express';
-import { JwtAuthGuard } from '../../../common/guards/jwt-auth.guard';
 import { ClientReportService } from './client-report.service';
 import { GetClientReportDto } from './dto/get-client-report.dto';
+import { Permissions } from '../../../common/decorators';
+import { ICurrentUser } from '../../../common/interfaces/current-user.interface';
 
 @ApiTags('Reports - Client')
 @ApiBearerAuth('bearer')
-@UseGuards(JwtAuthGuard)
 @Controller('reports/clients')
 export class ClientReportController {
   constructor(private readonly clientReportService: ClientReportService) {}
 
   @Get(':clientId')
+  @Permissions('report:read')
   @ApiOperation({ summary: 'Bitta mijoz hisoboti' })
   async getClientReport(
     @Param('clientId', ParseIntPipe) clientId: number,
-    @Headers('user-id') currentUserId: number,
-    @Headers('user-role') currentUserRole: string,
+    @Request() req: { user: ICurrentUser },
   ) {
     return {
       success: true,
       data: await this.clientReportService.getClientReport(
         clientId,
-        currentUserId,
-        currentUserRole,
+        req.user.id,
+        req.user.role_name,
       ),
     };
   }
 
   @Get()
+  @Permissions('report:read')
   @ApiOperation({ summary: "Mijozlar ro'yxati" })
   async getClientList(@Query() dto: GetClientReportDto) {
     return {
@@ -49,6 +49,7 @@ export class ClientReportController {
   }
 
   @Get('segmentation')
+  @Permissions('report:read')
   @ApiOperation({ summary: 'Mijoz segmentatsiyasi' })
   async getSegmentation() {
     return {
@@ -58,6 +59,7 @@ export class ClientReportController {
   }
 
   @Post('export')
+  @Permissions('report:read')
   @ApiOperation({ summary: 'Mijoz hisoboti export' })
   async exportClientReport(
     @Query('clientId') clientId: number | null,

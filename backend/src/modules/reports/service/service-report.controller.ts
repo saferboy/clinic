@@ -1,18 +1,18 @@
-import { Controller, Get, Post, Query, Res, UseGuards } from '@nestjs/common';
+import { Controller, Get, Post, Query, Res } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { Response } from 'express';
-import { JwtAuthGuard } from '../../../common/guards/jwt-auth.guard';
 import { ServiceReportService } from './service-report.service';
 import { GetServiceReportDto, GetServiceRankingDto, ExportServiceReportDto } from './dto/get-service-report.dto';
+import { Permissions } from '../../../common/decorators';
 
 @ApiTags('Reports - Service')
 @ApiBearerAuth('bearer')
-@UseGuards(JwtAuthGuard)
 @Controller('reports/services')
 export class ServiceReportController {
   constructor(private readonly serviceReportService: ServiceReportService) {}
 
   @Get()
+  @Permissions('report:read')
   @ApiBearerAuth()
   @ApiOperation({ summary: 'Xizmatlar hisoboti' })
   async getServiceReport(@Query() dto: GetServiceReportDto) {
@@ -20,6 +20,7 @@ export class ServiceReportController {
   }
 
   @Get('ranking')
+  @Permissions('report:read')
   @ApiBearerAuth()
   @ApiOperation({ summary: 'Xizmatlar reytingi' })
   async getRanking(@Query() dto: GetServiceRankingDto) {
@@ -27,6 +28,7 @@ export class ServiceReportController {
   }
 
   @Post('export')
+  @Permissions('report:read')
   @ApiBearerAuth()
   @ApiOperation({ summary: 'Xizmatlar export' })
   async export(@Query() dto: ExportServiceReportDto, @Res() res: Response) {

@@ -40,7 +40,7 @@ export class GetClientReportDto {
   source_id?: number;
 
   @ApiPropertyOptional({
-    description: 'Qarzдор mijozlar',
+    description: 'Qarzdor mijozlar',
     example: false,
   })
   @IsOptional()

@@ -8,6 +8,12 @@ import { GetDailyReportDto } from './dto/get-daily-report.dto';
 import { ExportDailyReportDto } from './dto/export-daily-report.dto';
 import * as ExcelJS from 'exceljs';
 
+import { toLocalDateString } from '../../../common/utils/date.util';
+import {
+  computeCommissions,
+  computeRoomUsage,
+  money,
+} from '../common/report-helpers';
 /**
  * Kunlik hisobot interfeyslari
  */
@@ -41,6 +47,8 @@ export interface RoomUsage {
   roomName: string;
   usageCount: number;
   totalMinutes: number;
+  /** totalMinutes / kun daqiqalari × 100 */
+  occupancyRate: number;
 }
 
 export interface RoomOccupancyStats {
@@ -100,7 +108,7 @@ export class DailyReportService {
    */
   async getDailyReport(dto: GetDailyReportDto): Promise<DailyReport> {
     // 1. Sanani aniqlash (bugun agar kiritilmasa)
-    const todayStr = new Date().toISOString().split('T')[0];
+    const todayStr = toLocalDateString();
     const dateStr = dto.date || todayStr;
 
     // 2. Kelajak sanani tekshirish (string solishtirish — timezone muammosini hal qiladi)
@@ -179,7 +187,7 @@ export class DailyReportService {
       switch (item.status) {
         case 'COMPLETED':
         case 'DONE':
-          stats.completedVisits = item._count.id;
+          stats.completedVisits += item._count.id;
           break;
         case 'SCHEDULED':
           stats.scheduledVisits = item._count.id;
@@ -294,82 +302,28 @@ export class DailyReportService {
       },
     });
 
-    const stats = await Promise.all(
-      doctorVisits.map(async (item) => {
-        const doctor = await this.prisma.user.findUnique({
-          where: { id: item.doctor_id! },
-          select: { id: true, full_name: true },
-        });
-
-        const commission = await this.calculateDoctorCommission(
-          item.doctor_id!,
-          startOfDay,
-          endOfDay,
-        );
-
-        return {
-          doctorId: item.doctor_id!,
-          doctorName: doctor?.full_name || 'Noma\'lum',
-          visitCount: item._count.id,
-          totalAmount: item._sum.total_amount?.toNumber() || 0,
-          commission,
-        };
+    const doctorIds = doctorVisits.map((item) => item.doctor_id!);
+    const [doctors, commissions] = await Promise.all([
+      this.prisma.user.findMany({
+        where: { id: { in: doctorIds } },
+        select: { id: true, full_name: true },
       }),
-    );
+      // Komissiya: faqat hisobga olinadigan visitlar, PERCENT → VisitService.total
+      computeCommissions(this.prisma, {
+        visit_date: { gte: startOfDay, lt: endOfDay },
+      }),
+    ]);
+    const doctorMap = new Map(doctors.map((d) => [d.id, d]));
+
+    const stats = doctorVisits.map((item) => ({
+      doctorId: item.doctor_id!,
+      doctorName: doctorMap.get(item.doctor_id!)?.full_name || 'Noma\'lum',
+      visitCount: item._count.id,
+      totalAmount: money(item._sum.total_amount),
+      commission: money(commissions.byDoctor.get(item.doctor_id!)),
+    }));
 
     return stats.sort((a, b) => b.visitCount - a.visitCount);
-  }
-
-  /**
-   * Shifokor komissiyasini hisoblash
-   */
-  private async calculateDoctorCommission(
-    doctorId: number,
-    startDate: Date,
-    endDate: Date,
-  ): Promise<number> {
-    const visitServices = await this.prisma.visitService.findMany({
-      where: {
-        visit: {
-          doctor_id: doctorId,
-          visit_date: {
-            gte: startDate,
-            lt: endDate,
-          },
-          deleted_at: null,
-        },
-        deleted_at: null,
-      },
-      include: {
-        service: true,
-      },
-    });
-
-    let totalCommission = 0;
-
-    for (const vs of visitServices) {
-      const serviceUser = await this.prisma.serviceUser.findFirst({
-        where: {
-          service_id: vs.service_id,
-          user_id: doctorId,
-          status: 'ACTIVE',
-          deleted_at: null,
-        },
-      });
-
-      if (serviceUser) {
-        if (serviceUser.type === 'FIXED') {
-          totalCommission += serviceUser.value.toNumber() * vs.quantity;
-        } else if (serviceUser.type === 'PERCENT') {
-          totalCommission +=
-            (vs.service?.price.toNumber() || 0) *
-            (serviceUser.value.toNumber() / 100) *
-            vs.quantity;
-        }
-      }
-    }
-
-    return totalCommission;
   }
 
   /**
@@ -379,50 +333,24 @@ export class DailyReportService {
     startOfDay: Date,
     endOfDay: Date,
   ): Promise<RoomOccupancyStats> {
-    const totalRooms = await this.prisma.room.count({
-      where: {
-        record_status: 'ACTIVE',
-        deleted_at: null,
-      },
-    });
-
-    const roomUsage = await this.prisma.visitRoom.groupBy({
-      by: ['room_id'],
-      _count: { id: true },
-      where: {
-        created_at: {
-          gte: startOfDay,
-          lt: endOfDay,
-        },
-        deleted_at: null,
-      },
-    });
-
-    const usedRooms = roomUsage.length;
-    const occupancyRate =
-      totalRooms > 0 ? (usedRooms / totalRooms) * 100 : 0;
-
-    const roomUsageDetails = await Promise.all(
-      roomUsage.map(async (item) => {
-        const room = await this.prisma.room.findUnique({
-          where: { id: item.room_id! },
-          select: { id: true, name: true },
-        });
-
-        return {
-          roomId: item.room_id!,
-          roomName: room?.name || 'Noma\'lum',
-          usageCount: item._count.id,
-          totalMinutes: 0,
-        };
-      }),
-    );
+    // VisitRoom started_at/ended_at bo'yicha (davrga qirqilgan) bandlik
+    const usage = await computeRoomUsage(this.prisma, startOfDay, endOfDay);
 
     return {
-      totalRooms,
-      usedRooms,
-      occupancyRate: Math.round(occupancyRate * 10) / 10,
-      roomUsage: roomUsageDetails.sort((a, b) => b.usageCount - a.usageCount),
+      totalRooms: usage.totalRooms,
+      usedRooms: usage.usedRooms,
+      // Ishlatilgan xonalar / jami faol xonalar (≤ 100)
+      occupancyRate:
+        usage.totalRooms > 0
+          ? Math.min(Math.round((usage.usedRooms / usage.totalRooms) * 100 * 10) / 10, 100)
+          : 0,
+      roomUsage: usage.rooms.map((r) => ({
+        roomId: r.roomId,
+        roomName: r.roomName,
+        usageCount: r.usageCount,
+        totalMinutes: r.totalMinutes,
+        occupancyRate: r.occupancyRate,
+      })),
     };
   }
 
@@ -576,7 +504,7 @@ export class DailyReportService {
 
     const currentReport = await this.getDailyReport({ date });
     const previousReport = await this.getDailyReport({
-      date: previousDate.toISOString().split('T')[0],
+      date: toLocalDateString(previousDate),
     });
 
     const visitChange = this.calculateChange(
@@ -596,7 +524,7 @@ export class DailyReportService {
 
     return {
       currentDate: date,
-      previousDate: previousDate.toISOString().split('T')[0],
+      previousDate: toLocalDateString(previousDate),
       visitChange,
       incomeChange,
       averageCheckChange,
@@ -630,8 +558,7 @@ export class DailyReportService {
   ): Promise<any> {
     // RBAC tekshiruvi
     if (
-      currentUserRole !== 'Admin' &&
-      currentUserRole !== 'Accountant' &&
+      !['SuperAdmin', 'Admin', 'Accountant'].includes(currentUserRole) &&
       currentUserId !== doctorId
     ) {
       throw new BadRequestException('RPT_003');
@@ -651,45 +578,22 @@ export class DailyReportService {
       },
       include: {
         client: { select: { id: true, full_name: true } },
-        visit_services: { include: { service: true } },
       },
     });
 
-    const visitDetails = await Promise.all(
-      visits.map(async (visit) => {
-        let commission = 0;
+    const commissions = await computeCommissions(this.prisma, {
+      doctor_id: doctorId,
+      visit_date: { gte: startOfDay, lt: endOfDay },
+    });
 
-        for (const vs of visit.visit_services) {
-          const serviceUser = await this.prisma.serviceUser.findFirst({
-            where: {
-              service_id: vs.service_id,
-              user_id: doctorId,
-              status: 'ACTIVE',
-              deleted_at: null,
-            },
-          });
-
-          if (serviceUser) {
-            if (serviceUser.type === 'FIXED') {
-              commission += serviceUser.value.toNumber() * vs.quantity;
-            } else if (serviceUser.type === 'PERCENT') {
-              commission +=
-                (vs.service?.price.toNumber() || 0) *
-                (serviceUser.value.toNumber() / 100) *
-                vs.quantity;
-            }
-          }
-        }
-
-        return {
-          visitId: visit.id,
-          clientName: visit.client?.full_name || 'Noma\'lum',
-          status: visit.status,
-          totalAmount: visit.total_amount.toNumber(),
-          commission,
-        };
-      }),
-    );
+    const visitDetails = visits.map((visit) => ({
+      visitId: visit.id,
+      clientName: visit.client?.full_name || 'Noma\'lum',
+      status: visit.status,
+      totalAmount: money(visit.total_amount),
+      // CANCELLED/NO_SHOW visitlar uchun komissiya 0
+      commission: money(commissions.byVisit.get(visit.id)),
+    }));
 
     const totalAmount = visitDetails.reduce(
       (sum, v) => sum + v.totalAmount,
