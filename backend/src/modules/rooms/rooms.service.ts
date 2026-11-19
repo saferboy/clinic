@@ -37,7 +37,7 @@ export class RoomsService {
   /**
    * Yangi xona yaratish
    */
-  async create(dto: CreateRoomDto, userId: number = 1) {
+  async create(dto: CreateRoomDto, userId: number) {
     // 1. Department mavjudligini tekshirish (agar kiritilgan bo'lsa)
     if (dto.department_id) {
       const department = await this.prisma.department.findUnique({
@@ -148,7 +148,7 @@ export class RoomsService {
           ...roomSelect,
           _count: {
             select: {
-              visit_rooms: { where: { status: 'IN_USE', deleted_at: null } },
+              visit_rooms: { where: { status: { in: ['ASSIGNED', 'IN_USE'] }, deleted_at: null } },
             },
           },
         },
@@ -267,7 +267,7 @@ export class RoomsService {
   /**
    * Xona yangilash
    */
-  async update(id: number, dto: UpdateRoomDto, userId: number = 1) {
+  async update(id: number, dto: UpdateRoomDto, userId: number) {
     // 1. Xona mavjudligini tekshirish
     const room = await this.findRaw(id);
 
@@ -334,7 +334,7 @@ export class RoomsService {
   /**
    * Xona status o'zgartirish
    */
-  async updateStatus(id: number, dto: UpdateRoomStatusDto, userId: number = 1) {
+  async updateStatus(id: number, dto: UpdateRoomStatusDto, userId: number) {
     // 1. Xona mavjudligini tekshirish
     const room = await this.findRaw(id);
 
@@ -350,19 +350,14 @@ export class RoomsService {
       throw new BadRequestException('Status o\'zgarishi mumkin emas');
     }
 
-    // 3. OCCUPIED ga o'zgartirishda VisitRoom tekshiruvi
-    if (dto.status === 'OCCUPIED') {
-      const activeVisit = await this.prisma.visitRoom.findFirst({
-        where: {
-          room_id: id,
-          status: 'IN_USE',
-          deleted_at: null,
-        },
-      });
-
-      if (!activeVisit) {
-        console.warn(`Room ${id} marked as OCCUPIED without active VisitRoom`);
-      }
+    // 3. Aktiv bemor bor xonani qo'lda bo'shatib/yopib bo'lmaydi (visit orqali bo'shatiladi)
+    const activeVisits = await this.prisma.visitRoom.count({
+      where: { room_id: id, status: { in: ['ASSIGNED', 'IN_USE'] }, deleted_at: null },
+    });
+    if (dto.status !== 'OCCUPIED' && activeVisits > 0) {
+      throw new BadRequestException(
+        "Xonada aktiv visit bor. Avval visitni yakunlang yoki xonani visit orqali bo'shating",
+      );
     }
 
     // 4. Status yangilash
@@ -386,7 +381,7 @@ export class RoomsService {
   /**
    * Xona o'chirish (Soft Delete)
    */
-  async remove(id: number, userId: number = 1) {
+  async remove(id: number, userId: number) {
     // 1. Xona mavjudligini tekshirish
     await this.findRaw(id);
 
@@ -394,7 +389,7 @@ export class RoomsService {
     const activeVisitCount = await this.prisma.visitRoom.count({
       where: {
         room_id: id,
-        status: 'IN_USE',
+        status: { in: ['ASSIGNED', 'IN_USE'] },
         deleted_at: null,
       },
     });

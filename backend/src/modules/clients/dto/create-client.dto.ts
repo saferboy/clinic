@@ -30,7 +30,8 @@ export class CreateClientDto {
   @IsNotEmpty({ message: "To'liq ism bo'sh bo'lmasligi kerak" })
   @MinLength(3, { message: "To'liq ism kamida 3 belgi bo'lishi kerak" })
   @MaxLength(100, { message: "To'liq ism 100 belgidan oshmasligi kerak" })
-  @Matches(/^[a-zA-ZЀ-ӿ\s'-]+$/, {
+  // Lotin, kirill, o'zbekcha oʻ/gʻ (U+02BB), ʼ (U+02BC), ‘ ’ ` apostroflari, nuqta va chiziqcha
+  @Matches(/^[a-zA-ZЀ-ӿ\s'ʻʼ‘’`.-]+$/, {
     message: "To'liq ism faqat harf, bo'shliq, ' va - belgilarini o'z ichiga olishi mumkin",
   })
   full_name: string;
@@ -57,7 +58,7 @@ export class CreateClientDto {
   @ApiPropertyOptional({ description: "Tug'ilgan sana", example: '1990-01-01' })
   @IsOptional()
   @IsDateString({}, { message: "Tug'ilgan sana to'g'ri formatda bo'lishi kerak (YYYY-MM-DD)" })
-  date_of_birth?: string;
+  date_of_birth?: string | null;
 
   @ApiPropertyOptional({ description: 'Viloyat ID', example: 1 })
   @IsOptional()

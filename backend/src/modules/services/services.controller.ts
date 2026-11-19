@@ -8,27 +8,29 @@ import {
   Patch,
   Post,
   Query,
-  UseGuards,
+  Request,
 } from '@nestjs/common';
 import { ApiTags, ApiBearerAuth, ApiQuery, ApiBody } from '@nestjs/swagger';
-import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { CreateServiceDto } from './dto/create-service.dto';
 import { UpdateServiceDto, UpdateServicePriceDto } from './dto/update-service.dto';
 import { ServicesService } from './services.service';
+import { Permissions } from '../../common/decorators';
+import { ICurrentUser } from '../../common/interfaces/current-user.interface';
 
 @ApiTags('services')
 @ApiBearerAuth('bearer')
-@UseGuards(JwtAuthGuard)
 @Controller('services')
 export class ServicesController {
   constructor(private readonly servicesService: ServicesService) {}
 
   @Post()
-  create(@Body() dto: CreateServiceDto) {
-    return this.servicesService.create(dto);
+  @Permissions('service:create')
+  create(@Request() req: { user: ICurrentUser }, @Body() dto: CreateServiceDto) {
+    return this.servicesService.create(dto, req.user.id);
   }
 
   @Get()
+  @Permissions('service:read')
   @ApiQuery({ name: 'page', required: false, type: Number, example: 1 })
   @ApiQuery({ name: 'limit', required: false, type: Number, example: 20 })
   @ApiQuery({ name: 'department_id', required: false, type: Number })
@@ -41,21 +43,25 @@ export class ServicesController {
   }
 
   @Get('departments/:departmentId')
+  @Permissions('service:read')
   findByDepartment(@Param('departmentId', ParseIntPipe) departmentId: number, @Query() query: any) {
     return this.servicesService.findByDepartment(departmentId, query);
   }
 
   @Get(':id')
+  @Permissions('service:read')
   findOne(@Param('id', ParseIntPipe) id: number) {
     return this.servicesService.findOne(id);
   }
 
   @Patch(':id')
-  update(@Param('id', ParseIntPipe) id: number, @Body() dto: UpdateServiceDto) {
-    return this.servicesService.update(id, dto);
+  @Permissions('service:update')
+  update(@Request() req: { user: ICurrentUser }, @Param('id', ParseIntPipe) id: number, @Body() dto: UpdateServiceDto) {
+    return this.servicesService.update(id, dto, req.user.id);
   }
 
   @Patch(':id/price')
+  @Permissions('service:update')
   @ApiBody({
     type: UpdateServicePriceDto,
     description: 'Xizmat narxini yangilash',
@@ -66,12 +72,13 @@ export class ServicesController {
       },
     },
   })
-  updatePrice(@Param('id', ParseIntPipe) id: number, @Body() dto: UpdateServicePriceDto) {
-    return this.servicesService.updatePrice(id, dto);
+  updatePrice(@Request() req: { user: ICurrentUser }, @Param('id', ParseIntPipe) id: number, @Body() dto: UpdateServicePriceDto) {
+    return this.servicesService.updatePrice(id, dto, req.user.id);
   }
 
   @Delete(':id')
-  remove(@Param('id', ParseIntPipe) id: number) {
-    return this.servicesService.remove(id);
+  @Permissions('service:delete')
+  remove(@Request() req: { user: ICurrentUser }, @Param('id', ParseIntPipe) id: number) {
+    return this.servicesService.remove(id, req.user.id);
   }
 }

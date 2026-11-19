@@ -33,7 +33,7 @@ export class ReferralsService {
   /**
    * Yangi tavsiya yaratish
    */
-  async create(dto: CreateReferralDto, userId: number = 1) {
+  async create(dto: CreateReferralDto, userId: number) {
     // 2. Tavsiya yaratish
     const referral = await this.prisma.referral.create({
       data: {
@@ -188,7 +188,7 @@ export class ReferralsService {
   /**
    * Tavsiya yangilash
    */
-  async update(id: number, dto: UpdateReferralDto, userId: number = 1) {
+  async update(id: number, dto: UpdateReferralDto, userId: number) {
     // 1. Tavsiya mavjudligini tekshirish
     const referral = await this.findRaw(id);
 
@@ -228,7 +228,7 @@ export class ReferralsService {
   /**
    * Visitga tavsiya biriktirish
    */
-  async linkToVisit(visitId: number, dto: { referral_id: number }, userId: number = 1) {
+  async linkToVisit(visitId: number, dto: { referral_id: number }, userId: number) {
     // 1. Visit mavjudligini tekshirish
     const visit = await this.prisma.visit.findUnique({
       where: { id: visitId },
@@ -289,7 +289,7 @@ export class ReferralsService {
   /**
    * Tavsiya o'chirish (Soft Delete)
    */
-  async remove(id: number, userId: number = 1) {
+  async remove(id: number, userId: number) {
     // 1. Tavsiya mavjudligini tekshirish
     await this.findRaw(id);
 

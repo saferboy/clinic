@@ -1,10 +1,19 @@
 import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
+import { buildXlsx } from '../../common/utils/excel.util';
+import {
+  assertPayable,
+  lockVisit,
+  recalculateVisit,
+  updateClientBalance,
+} from '../../common/finance/visit-finance';
 import { CreatePaymentDto } from './dto/create-payment.dto';
 import { CreateClientPaidDto } from './dto/create-client-paid.dto';
 import { CreateOtherPaidGroupDto, UpdateOtherPaidGroupDto } from './dto/create-other-paid-group.dto';
 import { CreateOtherPaidDto } from './dto/create-other-paid.dto';
 
+import { startOfDay, endOfDay } from '../../common/utils/date.util';
 @Injectable()
 export class PaymentsService {
   constructor(private readonly prisma: PrismaService) {}
@@ -13,62 +22,64 @@ export class PaymentsService {
   // Payment
   // ----------------------------------------------------------------
 
-  async createPayment(dto: CreatePaymentDto, userId: number = 1) {
-    // Visit mavjudligi va amount validatsiyasi
-    if (dto.visit_id) {
-      const visit = await this.prisma.visit.findUnique({
-        where: { id: dto.visit_id },
+  async createPayment(dto: CreatePaymentDto, userId: number) {
+    const payment = await this.prisma.$transaction(async (tx) => {
+      let clientId = dto.client_id;
+
+      if (dto.visit_id) {
+        // Visit bloklanadi va qarz yangidan hisoblanadi (eskirgan debt_amount ga ishonilmaydi)
+        await lockVisit(tx, dto.visit_id);
+        const visit = await recalculateVisit(tx, dto.visit_id);
+
+        // client_id visitdan olinadi; boshqa mijoz yuborilsa — xato
+        if (dto.client_id && visit.client_id && dto.client_id !== visit.client_id) {
+          throw new BadRequestException("client_id visit mijoziga mos kelmaydi");
+        }
+        clientId = visit.client_id ?? undefined;
+
+        if (dto.payment_type === 'INCOME') {
+          assertPayable(visit, dto.amount);
+        } else {
+          // OUTCOME (qaytarish) to'langan summadan oshmasligi kerak
+          if (new Prisma.Decimal(dto.amount).gt(visit.paid_amount)) {
+            throw new BadRequestException(
+              `Qaytarish summasi to'langan summadan oshmasligi kerak. To'langan: ${visit.paid_amount.toFixed(0)} so'm`,
+            );
+          }
+        }
+      } else if (clientId) {
+        const client = await tx.client.findFirst({ where: { id: clientId, deleted_at: null } });
+        if (!client) throw new NotFoundException('Mijoz topilmadi');
+      }
+
+      const created = await tx.payment.create({
+        data: {
+          payment_type: dto.payment_type,
+          amount: dto.amount,
+          description: dto.description,
+          client_id: clientId,
+          visit_id: dto.visit_id,
+          // Pulni qabul qilgan xodim — joriy foydalanuvchi (agar boshqasi ko'rsatilmagan bo'lsa)
+          user_id: dto.user_id ?? userId,
+          payment_date: dto.payment_date ? new Date(dto.payment_date) : new Date(),
+          registered_by: userId,
+        },
+        include: {
+          client: {
+            select: { id: true, full_name: true, phone: true },
+          },
+          register_user: {
+            select: { id: true, full_name: true },
+          },
+        },
       });
 
-      if (!visit || visit.deleted_at) {
-        throw new NotFoundException('Visit topilmadi');
+      if (dto.visit_id) {
+        await recalculateVisit(tx, dto.visit_id);
       }
-
-      if (dto.payment_type === 'INCOME') {
-        const debtAmount = Number(visit.debt_amount);
-        if (debtAmount <= 0) {
-          throw new BadRequestException("Bu visit uchun qarz mavjud emas");
-        }
-        if (dto.amount > debtAmount) {
-          throw new BadRequestException(
-            `To'lov summasi qarzdan oshib ketdi. Maksimal: ${debtAmount} so'm`,
-          );
-        }
-      }
-    }
-
-    const payment = await this.prisma.payment.create({
-      data: {
-        payment_type: dto.payment_type,
-        amount: dto.amount,
-        description: dto.description,
-        client_id: dto.client_id,
-        visit_id: dto.visit_id,
-        user_id: dto.user_id,
-        payment_date: dto.payment_date ? new Date(dto.payment_date) : new Date(),
-        created_at: new Date(),
-        updated_at: new Date(),
-        registered_by: userId,
-      },
-      include: {
-        client: {
-          select: { id: true, full_name: true, phone: true },
-        },
-        register_user: {
-          select: { id: true, full_name: true },
-        },
-      },
+      await updateClientBalance(tx, clientId);
+      return created;
     });
-
-    // Visit bilan bog'liq bo'lsa, visit miqdorlarini yangilash
-    if (dto.visit_id) {
-      await this.recalculateVisitAmounts(dto.visit_id);
-    }
-
-    // Client balance yangilash
-    if (dto.client_id) {
-      await this.updateClientBalance(dto.client_id);
-    }
 
     return {
       success: true,
@@ -90,9 +101,9 @@ export class PaymentsService {
 
     if (query.date_from || query.date_to) {
       where.payment_date = {
-        gte: query.date_from ? new Date(query.date_from) : undefined,
+        gte: query.date_from ? startOfDay(query.date_from) : undefined,
         lte: query.date_to
-          ? new Date(new Date(query.date_to).setHours(23, 59, 59, 999))
+          ? endOfDay(query.date_to)
           : undefined,
       };
     }
@@ -131,13 +142,62 @@ export class PaymentsService {
     };
   }
 
+  /**
+   * To'lovlarni Excel ga eksport (findPayments filtrlari, max 10 000 qator)
+   */
+  async exportPayments(query: any): Promise<Buffer> {
+    const where: any = { deleted_at: null };
+    if (query.payment_type) where.payment_type = query.payment_type;
+    if (query.client_id) where.client_id = Number(query.client_id);
+    if (query.date_from || query.date_to) {
+      where.payment_date = {
+        gte: query.date_from ? startOfDay(query.date_from) : undefined,
+        lte: query.date_to ? endOfDay(query.date_to) : undefined,
+      };
+    }
+    const rows = await this.prisma.payment.findMany({
+      where,
+      orderBy: { payment_date: 'desc' },
+      take: 10_000,
+      include: {
+        client: { select: { full_name: true, phone: true } },
+        user: { select: { full_name: true } },
+      },
+    });
+    return buildXlsx(
+      "To'lovlar",
+      [
+        { header: 'ID', key: 'id', width: 8 },
+        { header: 'Sana', key: 'date', width: 18 },
+        { header: 'Turi', key: 'type', width: 10 },
+        { header: 'Summa', key: 'amount', width: 14 },
+        { header: 'Mijoz', key: 'client', width: 28 },
+        { header: 'Telefon', key: 'phone', width: 16 },
+        { header: 'Visit', key: 'visit', width: 8 },
+        { header: 'Qabul qilgan', key: 'user', width: 22 },
+        { header: 'Izoh', key: 'description', width: 30 },
+      ],
+      rows.map((p) => ({
+        id: p.id,
+        date: new Date(p.payment_date).toLocaleString('uz-UZ'),
+        type: p.payment_type === 'INCOME' ? 'Kirim' : 'Chiqim',
+        amount: Number(p.amount),
+        client: p.client?.full_name ?? '',
+        phone: p.client?.phone ?? '',
+        visit: p.visit_id ?? '',
+        user: p.user?.full_name ?? '',
+        description: p.description ?? '',
+      })),
+    );
+  }
+
   async findPaymentSummary(date_from?: string, date_to?: string) {
     const dateFilter =
       date_from || date_to
         ? {
-            gte: date_from ? new Date(date_from) : undefined,
+            gte: date_from ? startOfDay(date_from) : undefined,
             lte: date_to
-              ? new Date(new Date(date_to).setHours(23, 59, 59, 999))
+              ? endOfDay(date_to)
               : undefined,
           }
         : undefined;
@@ -242,26 +302,23 @@ export class PaymentsService {
     };
   }
 
-  async removePayment(id: number) {
-    const payment = await this.prisma.payment.findUnique({ where: { id } });
-    if (!payment || payment.deleted_at) {
-      throw new NotFoundException("To'lov topilmadi");
-    }
+  async removePayment(id: number, userId: number) {
+    await this.prisma.$transaction(async (tx) => {
+      const payment = await tx.payment.findUnique({ where: { id } });
+      if (!payment || payment.deleted_at) {
+        throw new NotFoundException("To'lov topilmadi");
+      }
+      if (payment.visit_id) await lockVisit(tx, payment.visit_id).catch(() => undefined);
 
-    const deleted = await this.prisma.payment.update({
-      where: { id },
-      data: { deleted_at: new Date(), updated_at: new Date() },
+      await tx.payment.update({
+        where: { id },
+        data: { deleted_at: new Date(), modified_by: userId },
+      });
+
+      // Visit qayta hisoblanadi: qarz paydo bo'lsa DONE → COMPLETED qaytadi
+      if (payment.visit_id) await recalculateVisit(tx, payment.visit_id);
+      await updateClientBalance(tx, payment.client_id);
     });
-
-    // Visit bilan bog'liq bo'lsa, visit miqdorlarini yangilash
-    if (deleted.visit_id) {
-      await this.recalculateVisitAmounts(deleted.visit_id);
-    }
-
-    // Client balance yangilash
-    if (deleted.client_id) {
-      await this.updateClientBalance(deleted.client_id);
-    }
 
     return {
       success: true,
@@ -274,40 +331,112 @@ export class PaymentsService {
   // ClientPaid
   // ----------------------------------------------------------------
 
-  async createClientPaid(dto: CreateClientPaidDto, userId: number = 1) {
-    const clientPaid = await this.prisma.clientPaid.create({
-      data: {
-        client_id: dto.client_id,
-        amount: dto.amount,
-        visit_id: dto.visit_id,
-        description: dto.description,
-        payment_date: dto.payment_date ? new Date(dto.payment_date) : new Date(),
-        created_at: new Date(),
-        updated_at: new Date(),
-        registered_by: userId,
-      },
-      include: {
-        client: {
-          select: { id: true, full_name: true, phone: true },
+  async createClientPaid(dto: CreateClientPaidDto, userId: number) {
+    const clientPaid = await this.prisma.$transaction(async (tx) => {
+      const client = await tx.client.findFirst({ where: { id: dto.client_id, deleted_at: null } });
+      if (!client) throw new NotFoundException('Mijoz topilmadi');
+
+      if (dto.visit_id) {
+        await lockVisit(tx, dto.visit_id);
+        const visit = await recalculateVisit(tx, dto.visit_id);
+        if (visit.client_id !== dto.client_id) {
+          throw new BadRequestException('Visit boshqa mijozga tegishli');
+        }
+        assertPayable(visit, dto.amount);
+      } else if (new Prisma.Decimal(dto.amount).lte(0)) {
+        throw new BadRequestException("Summa musbat bo'lishi kerak");
+      }
+
+      const created = await tx.clientPaid.create({
+        data: {
+          client_id: dto.client_id,
+          amount: dto.amount,
+          visit_id: dto.visit_id,
+          description: dto.description,
+          payment_date: dto.payment_date ? new Date(dto.payment_date) : new Date(),
+          registered_by: userId,
         },
-      },
+        include: {
+          client: {
+            select: { id: true, full_name: true, phone: true },
+          },
+        },
+      });
+
+      if (dto.visit_id) await recalculateVisit(tx, dto.visit_id);
+      await updateClientBalance(tx, dto.client_id);
+      return created;
     });
-
-    // Visit bilan bog'liq bo'lsa, visit miqdorlarini yangilash
-    if (dto.visit_id) {
-      await this.recalculateVisitAmounts(dto.visit_id);
-    }
-
-    // Client balance yangilash
-    if (dto.client_id) {
-      await this.updateClientBalance(dto.client_id);
-    }
 
     return {
       success: true,
       message: "Mijoz to'lovi muvaffaqiyatli yaratildi",
       data: clientPaid,
     };
+  }
+
+  /**
+   * Mijoz avansini (visitga bog'lanmagan ClientPaid) visit qarziga yo'naltirish.
+   * Avans summasidan visit qarzigacha bo'lgan qismi visitga bog'langan ClientPaid bo'lib o'tadi.
+   */
+  async applyAdvanceToVisit(clientId: number, visitId: number, amount: number | undefined, userId: number) {
+    const result = await this.prisma.$transaction(async (tx) => {
+      await lockVisit(tx, visitId);
+      const visit = await recalculateVisit(tx, visitId);
+      if (visit.client_id !== clientId) {
+        throw new BadRequestException('Visit boshqa mijozga tegishli');
+      }
+
+      // Avans = visitga bog'lanmagan ClientPaid yozuvlari (eng eskisidan boshlab ishlatiladi)
+      const free = await tx.clientPaid.findMany({
+        where: { client_id: clientId, visit_id: null, deleted_at: null, amount: { gt: 0 } },
+        orderBy: { payment_date: 'asc' },
+      });
+      const available = free.reduce((sum, r) => sum.plus(r.amount), new Prisma.Decimal(0));
+      if (available.lte(0)) throw new BadRequestException("Mijozda avans yo'q");
+
+      const want =
+        amount !== undefined ? new Prisma.Decimal(amount) : Prisma.Decimal.min(available, visit.debt_amount);
+      if (want.gt(available)) {
+        throw new BadRequestException(`Avans yetarli emas. Mavjud: ${available.toFixed(0)} so'm`);
+      }
+      assertPayable(visit, want);
+
+      // Avans yozuvlarini visitga bog'lash; oxirgisi kerak bo'lsa ikkiga bo'linadi
+      let remaining = want;
+      const appliedIds: number[] = [];
+      for (const row of free) {
+        if (remaining.lte(0)) break;
+        if (row.amount.lte(remaining)) {
+          await tx.clientPaid.update({ where: { id: row.id }, data: { visit_id: visitId, modified_by: userId } });
+          appliedIds.push(row.id);
+          remaining = remaining.minus(row.amount);
+        } else {
+          await tx.clientPaid.update({
+            where: { id: row.id },
+            data: { amount: row.amount.minus(remaining), modified_by: userId },
+          });
+          const part = await tx.clientPaid.create({
+            data: {
+              client_id: clientId,
+              visit_id: visitId,
+              amount: remaining,
+              description: row.description ? `${row.description} (avansdan)` : 'Avansdan to\'lov',
+              payment_date: row.payment_date,
+              registered_by: userId,
+            },
+          });
+          appliedIds.push(part.id);
+          remaining = new Prisma.Decimal(0);
+        }
+      }
+
+      await recalculateVisit(tx, visitId);
+      await updateClientBalance(tx, clientId);
+      return { applied: want, clientPaidIds: appliedIds };
+    });
+
+    return { success: true, message: "Avans visit qarziga yo'naltirildi", data: result };
   }
 
   async findClientPaid(query: any) {
@@ -323,9 +452,9 @@ export class PaymentsService {
 
     if (query.date_from || query.date_to) {
       where.payment_date = {
-        gte: query.date_from ? new Date(query.date_from) : undefined,
+        gte: query.date_from ? startOfDay(query.date_from) : undefined,
         lte: query.date_to
-          ? new Date(new Date(query.date_to).setHours(23, 59, 59, 999))
+          ? endOfDay(query.date_to)
           : undefined,
       };
     }
@@ -356,25 +485,22 @@ export class PaymentsService {
     };
   }
 
-  async removeClientPaid(id: number) {
-    const record = await this.prisma.clientPaid.findUnique({ where: { id } });
-    if (!record || record.deleted_at) {
-      throw new NotFoundException("Mijoz to'lovi topilmadi");
-    }
+  async removeClientPaid(id: number, userId: number) {
+    await this.prisma.$transaction(async (tx) => {
+      const record = await tx.clientPaid.findUnique({ where: { id } });
+      if (!record || record.deleted_at) {
+        throw new NotFoundException("Mijoz to'lovi topilmadi");
+      }
+      if (record.visit_id) await lockVisit(tx, record.visit_id).catch(() => undefined);
 
-    const deleted = await this.prisma.clientPaid.update({
-      where: { id },
-      data: { deleted_at: new Date(), updated_at: new Date() },
+      await tx.clientPaid.update({
+        where: { id },
+        data: { deleted_at: new Date(), modified_by: userId },
+      });
+
+      if (record.visit_id) await recalculateVisit(tx, record.visit_id);
+      await updateClientBalance(tx, record.client_id);
     });
-
-    if (deleted.visit_id) {
-      await this.recalculateVisitAmounts(deleted.visit_id);
-    }
-
-    // Client balance yangilash
-    if (deleted.client_id) {
-      await this.updateClientBalance(deleted.client_id);
-    }
 
     return {
       success: true,
@@ -387,7 +513,7 @@ export class PaymentsService {
   // OtherPaidGroup
   // ----------------------------------------------------------------
 
-  async createOtherPaidGroup(dto: CreateOtherPaidGroupDto, userId: number = 1) {
+  async createOtherPaidGroup(dto: CreateOtherPaidGroupDto, userId: number) {
     const group = await this.prisma.otherPaidGroup.create({
       data: {
         name: dto.name,
@@ -418,7 +544,7 @@ export class PaymentsService {
     };
   }
 
-  async updateOtherPaidGroup(id: number, dto: UpdateOtherPaidGroupDto, userId: number = 1) {
+  async updateOtherPaidGroup(id: number, dto: UpdateOtherPaidGroupDto, userId: number) {
     const group = await this.prisma.otherPaidGroup.findUnique({ where: { id } });
     if (!group || group.deleted_at) {
       throw new NotFoundException('Guruh topilmadi');
@@ -440,15 +566,20 @@ export class PaymentsService {
     };
   }
 
-  async removeOtherPaidGroup(id: number) {
+  async removeOtherPaidGroup(id: number, userId: number) {
     const group = await this.prisma.otherPaidGroup.findUnique({ where: { id } });
     if (!group || group.deleted_at) {
       throw new NotFoundException('Guruh topilmadi');
     }
 
+    const used = await this.prisma.otherPaid.count({ where: { group_id: id, deleted_at: null } });
+    if (used > 0) {
+      throw new BadRequestException(`Bu guruhda ${used} ta to'lov bor. Avval ularni o'chiring`);
+    }
+
     await this.prisma.otherPaidGroup.update({
       where: { id },
-      data: { deleted_at: new Date(), updated_at: new Date() },
+      data: { deleted_at: new Date(), modified_by: userId },
     });
 
     return {
@@ -462,7 +593,12 @@ export class PaymentsService {
   // OtherPaid
   // ----------------------------------------------------------------
 
-  async createOtherPaid(dto: CreateOtherPaidDto, userId: number = 1) {
+  async createOtherPaid(dto: CreateOtherPaidDto, userId: number) {
+    if (dto.group_id) {
+      const group = await this.prisma.otherPaidGroup.findFirst({ where: { id: dto.group_id, deleted_at: null } });
+      if (!group) throw new NotFoundException('Guruh topilmadi');
+    }
+
     const record = await this.prisma.otherPaid.create({
       data: {
         type: dto.type,
@@ -499,9 +635,9 @@ export class PaymentsService {
 
     if (query.date_from || query.date_to) {
       where.payment_date = {
-        gte: query.date_from ? new Date(query.date_from) : undefined,
+        gte: query.date_from ? startOfDay(query.date_from) : undefined,
         lte: query.date_to
-          ? new Date(new Date(query.date_to).setHours(23, 59, 59, 999))
+          ? endOfDay(query.date_to)
           : undefined,
       };
     }
@@ -530,7 +666,7 @@ export class PaymentsService {
     };
   }
 
-  async removeOtherPaid(id: number) {
+  async removeOtherPaid(id: number, userId: number) {
     const record = await this.prisma.otherPaid.findUnique({ where: { id } });
     if (!record || record.deleted_at) {
       throw new NotFoundException("Boshqa to'lov topilmadi");
@@ -538,7 +674,7 @@ export class PaymentsService {
 
     await this.prisma.otherPaid.update({
       where: { id },
-      data: { deleted_at: new Date(), updated_at: new Date() },
+      data: { deleted_at: new Date(), modified_by: userId },
     });
 
     return {
@@ -546,82 +682,5 @@ export class PaymentsService {
       message: "Boshqa to'lov muvaffaqiyatli o'chirildi",
       data: null,
     };
-  }
-
-  // ----------------------------------------------------------------
-  // Helper: Visit miqdorlarini qayta hisoblash
-  // ----------------------------------------------------------------
-
-  private async updateClientBalance(clientId: number): Promise<void> {
-    const [visitsAgg, clientPaidAgg, paymentsAgg] = await Promise.all([
-      this.prisma.visit.aggregate({
-        where: { client_id: clientId, deleted_at: null },
-        _sum: { debt_amount: true },
-      }),
-      this.prisma.clientPaid.aggregate({
-        where: { client_id: clientId, deleted_at: null },
-        _sum: { amount: true },
-      }),
-      this.prisma.payment.aggregate({
-        where: { client_id: clientId, deleted_at: null, payment_type: 'INCOME' },
-        _sum: { amount: true },
-      }),
-    ]);
-
-    const totalDebt = Number(visitsAgg._sum.debt_amount || 0);
-    const totalPrepaid = Number(clientPaidAgg._sum.amount || 0);
-    const totalPaid = Number(paymentsAgg._sum.amount || 0);
-    const balance = totalPrepaid + totalPaid - totalDebt;
-
-    await this.prisma.client.update({
-      where: { id: clientId },
-      data: { balance, updated_at: new Date() },
-    });
-  }
-
-  private async recalculateVisitAmounts(visitId: number): Promise<void> {
-    // Barcha VisitService yozuvlarini yig'ish
-    const services = await this.prisma.visitService.aggregate({
-      where: { visit_id: visitId, deleted_at: null },
-      _sum: { total: true },
-    });
-
-    // Barcha Payment (INCOME) yozuvlarini yig'ish
-    const payments = await this.prisma.payment.aggregate({
-      where: { visit_id: visitId, deleted_at: null, payment_type: 'INCOME' },
-      _sum: { amount: true },
-    });
-
-    // Barcha ClientPaid yozuvlarini yig'ish
-    const clientPaid = await this.prisma.clientPaid.aggregate({
-      where: { visit_id: visitId, deleted_at: null },
-      _sum: { amount: true },
-    });
-
-    const total_amount = Number(services._sum.total || 0);
-    const paid_amount =
-      Number(payments._sum.amount || 0) + Number(clientPaid._sum.amount || 0);
-    const debt_amount = total_amount - paid_amount;
-
-    const visit = await this.prisma.visit.findUnique({
-      where: { id: visitId },
-      select: { status: true },
-    });
-
-    const shouldMarkDone =
-      debt_amount <= 0 &&
-      total_amount > 0 &&
-      visit?.status === 'COMPLETED';
-
-    await this.prisma.visit.update({
-      where: { id: visitId },
-      data: {
-        total_amount,
-        paid_amount,
-        debt_amount,
-        ...(shouldMarkDone ? { status: 'DONE' } : {}),
-        updated_at: new Date(),
-      },
-    });
   }
 }

@@ -9,28 +9,28 @@ import {
   Post,
   Query,
   Request,
-  UseGuards,
 } from '@nestjs/common';
 import { ApiTags, ApiBearerAuth, ApiQuery, ApiBody } from '@nestjs/swagger';
-import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { CreateRoomDto } from './dto/create-room.dto';
 import { UpdateRoomDto, UpdateRoomStatusDto } from './dto/update-room.dto';
 import { RoomsService } from './rooms.service';
 import { ICurrentUser } from '../../common/interfaces/current-user.interface';
+import { Permissions } from '../../common/decorators';
 
 @ApiTags('rooms')
 @ApiBearerAuth('bearer')
-@UseGuards(JwtAuthGuard)
 @Controller('rooms')
 export class RoomsController {
   constructor(private readonly roomsService: RoomsService) {}
 
   @Post()
+  @Permissions('room:create')
   create(@Request() req: { user: ICurrentUser }, @Body() dto: CreateRoomDto) {
     return this.roomsService.create(dto, req.user.id);
   }
 
   @Get()
+  @Permissions('room:read')
   @ApiQuery({ name: 'page', required: false, type: Number, example: 1 })
   @ApiQuery({ name: 'limit', required: false, type: Number, example: 20 })
   @ApiQuery({ name: 'department_id', required: false, type: Number })
@@ -42,6 +42,7 @@ export class RoomsController {
   }
 
   @Get('available')
+  @Permissions('room:read')
   @ApiQuery({ name: 'department_id', required: false, type: Number })
   @ApiQuery({ name: 'limit', required: false, type: Number, example: 10 })
   findAvailable(@Query() query: { department_id?: number; limit?: number }) {
@@ -49,22 +50,26 @@ export class RoomsController {
   }
 
   @Get('stats')
+  @Permissions('room:read')
   @ApiQuery({ name: 'department_id', required: false, type: Number })
   getStats(@Query() query: { department_id?: number }) {
     return this.roomsService.getStats(query.department_id);
   }
 
   @Get(':id')
+  @Permissions('room:read')
   findOne(@Param('id', ParseIntPipe) id: number) {
     return this.roomsService.findOne(id);
   }
 
   @Patch(':id')
+  @Permissions('room:update')
   update(@Request() req: { user: ICurrentUser }, @Param('id', ParseIntPipe) id: number, @Body() dto: UpdateRoomDto) {
     return this.roomsService.update(id, dto, req.user.id);
   }
 
   @Patch(':id/status')
+  @Permissions('room:update')
   @ApiBody({
     type: UpdateRoomStatusDto,
     description: 'Xona statusini o\'zgartirish',
@@ -88,6 +93,7 @@ export class RoomsController {
   }
 
   @Delete(':id')
+  @Permissions('room:delete')
   remove(@Request() req: { user: ICurrentUser }, @Param('id', ParseIntPipe) id: number) {
     return this.roomsService.remove(id, req.user.id);
   }

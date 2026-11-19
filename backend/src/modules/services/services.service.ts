@@ -37,7 +37,7 @@ export class ServicesService {
   /**
    * Yangi xizmat yaratish
    */
-  async create(dto: CreateServiceDto, userId: number = 1) {
+  async create(dto: CreateServiceDto, userId: number) {
     // 1. Department mavjudligini tekshirish (agar kiritilgan bo'lsa)
     if (dto.department_id) {
       const department = await this.prisma.department.findUnique({
@@ -234,7 +234,7 @@ export class ServicesService {
   /**
    * Xizmat yangilash
    */
-  async update(id: number, dto: UpdateServiceDto, userId: number = 1) {
+  async update(id: number, dto: UpdateServiceDto, userId: number) {
     // 1. Xizmat mavjudligini tekshirish
     const service = await this.findRaw(id);
 
@@ -295,7 +295,7 @@ export class ServicesService {
   /**
    * Xizmat narxini yangilash
    */
-  async updatePrice(id: number, dto: UpdateServicePriceDto, userId: number = 1) {
+  async updatePrice(id: number, dto: UpdateServicePriceDto, userId: number) {
     // 1. Xizmat mavjudligini tekshirish
     const service = await this.findRaw(id);
 
@@ -332,31 +332,28 @@ export class ServicesService {
   /**
    * Xizmat o'chirish (Soft Delete)
    */
-  async remove(id: number, userId: number = 1) {
+  async remove(id: number, userId: number) {
     // 1. Xizmat mavjudligini tekshirish
     await this.findRaw(id);
 
-    // 2. Bog'liq yozuvlarni tekshirish
-    const visitServiceCount = await this.prisma.visitService.count({
+    // 2. Ochiq (SCHEDULED/IN_PROGRESS) visitlarda ishlatilayotgan xizmat o'chirilmaydi.
+    //    Yakunlangan visitlardagi tarix saqlanadi (soft delete).
+    const openUsage = await this.prisma.visitService.count({
       where: {
         service_id: id,
         deleted_at: null,
+        visit: { deleted_at: null, status: { in: ['SCHEDULED', 'IN_PROGRESS'] } },
       },
     });
-
-    const serviceUserCount = await this.prisma.serviceUser.count({
-      where: {
-        service_id: id,
-        deleted_at: null,
-      },
-    });
-
-    // 3. Warning log (agar bog'liq yozuvlar bo'lsa)
-    if (visitServiceCount > 0 || serviceUserCount > 0) {
-      console.warn(
-        `Service ${id} has ${visitServiceCount} visit services and ${serviceUserCount} service users. These records will be cascade deleted.`,
-      );
+    if (openUsage > 0) {
+      throw new BadRequestException(`Xizmat ${openUsage} ta ochiq visitda ishlatilmoqda`);
     }
+
+    // Shifokor stavkalari ham soft delete qilinadi
+    await this.prisma.serviceUser.updateMany({
+      where: { service_id: id, deleted_at: null },
+      data: { deleted_at: new Date(), modified_by: userId },
+    });
 
     // 4. Soft Delete
     const deleted = await this.prisma.service.update({

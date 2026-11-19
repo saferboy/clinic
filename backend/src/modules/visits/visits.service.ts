@@ -4,8 +4,9 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { Prisma, Visit } from '@prisma/client';
+import { Prisma, Visit, VisitStatus } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
+import { buildXlsx } from '../../common/utils/excel.util';
 import { CreateVisitDto } from './dto/create-visit.dto';
 import {
   UpdateVisitDto,
@@ -14,8 +15,18 @@ import {
   AssignVisitRoomDto,
   LinkVisitReferralDto,
   CreateVisitPaymentDto,
+  UpdateVisitServiceDto,
 } from './dto/update-visit.dto';
+import {
+  Tx,
+  assertPayable,
+  assertTransition,
+  lockVisit,
+  recalculateVisit,
+  updateClientBalance,
+} from '../../common/finance/visit-finance';
 
+import { startOfDay, endOfDay } from '../../common/utils/date.util';
 const visitSelect = {
   id: true,
   client_id: true,
@@ -59,7 +70,7 @@ export class VisitsService {
   /**
    * Yangi visit yaratish
    */
-  async create(dto: CreateVisitDto, userId: number = 1) {
+  async create(dto: CreateVisitDto, userId: number) {
     // 1. Client mavjudligini tekshirish
     const client = await this.prisma.client.findUnique({
       where: { id: dto.client_id },
@@ -71,109 +82,76 @@ export class VisitsService {
 
     // 2. Doctor mavjudligini tekshirish (agar kiritilgan bo'lsa)
     if (dto.doctor_id) {
-      const doctor = await this.prisma.user.findUnique({
-        where: { id: dto.doctor_id },
-        include: { role: true },
-      });
-
-      if (!doctor || doctor.deleted_at || doctor.status !== 'ACTIVE') {
-        throw new NotFoundException('Shifokor topilmadi yoki faol emas');
-      }
-      if (!doctor.role || (doctor.role.name !== 'Doctor' && doctor.role.name !== 'Nurse')) {
-        throw new NotFoundException(`Foydalanuvchi roli "${doctor.role?.name || 'N/A'}" - faqat Doctor yoki Nurse roli tanlash mumkin`);
-      }
+      await this.assertDoctor(dto.doctor_id);
     }
 
-    // 3. Room mavjudligini tekshirish (agar kiritilgan bo'lsa)
-    if (dto.room_id) {
-      const room = await this.prisma.room.findUnique({
-        where: { id: dto.room_id },
-      });
-
-      if (!room || room.deleted_at || room.record_status !== 'ACTIVE') {
-        throw new NotFoundException('Xona topilmadi');
-      }
+    // 3. Boshlang'ich status: faqat SCHEDULED yoki IN_PROGRESS
+    const initialStatus = dto.status || 'SCHEDULED';
+    if (!['SCHEDULED', 'IN_PROGRESS'].includes(initialStatus)) {
+      throw new BadRequestException("Yangi visit faqat SCHEDULED yoki IN_PROGRESS statusida yaratiladi");
     }
 
-    // 4. Services mavjudligini tekshirish (agar kiritilgan bo'lsa)
-    if (dto.service_ids && dto.service_ids.length > 0) {
-      const services = await this.prisma.service.findMany({
-        where: { id: { in: dto.service_ids } },
-      });
-
-      if (services.length !== dto.service_ids.length) {
-        throw new NotFoundException('Ba\'zi xizmatlar topilmadi');
-      }
+    // 4. Xizmatlar: takrorlarni olib tashlash, faqat faol xizmatlar
+    const serviceIds = [...new Set(dto.service_ids ?? [])];
+    const services = serviceIds.length
+      ? await this.prisma.service.findMany({
+          where: { id: { in: serviceIds }, deleted_at: null, status: 'ACTIVE' },
+        })
+      : [];
+    if (services.length !== serviceIds.length) {
+      throw new NotFoundException("Ba'zi xizmatlar topilmadi yoki faol emas");
     }
 
-    // 5. Visit yaratish
-    const visit = await this.prisma.visit.create({
-      data: {
-        client_id: dto.client_id,
-        doctor_id: dto.doctor_id,
-        status: dto.status || 'SCHEDULED',
-        visit_date: dto.visit_date ? new Date(dto.visit_date) : new Date(),
-        description: dto.description,
-        total_amount: 0,
-        paid_amount: 0,
-        debt_amount: 0,
-        created_at: new Date(),
-        updated_at: new Date(),
-        registered_by: userId,
-      },
-      select: visitSelect,
-    });
-
-    // 6. Room biriktirish (agar kiritilgan bo'lsa)
-    if (dto.room_id) {
-      await this.prisma.visitRoom.create({
+    // 5. Hammasi bitta tranzaksiyada
+    const visitId = await this.prisma.$transaction(async (tx) => {
+      const visit = await tx.visit.create({
         data: {
-          visit_id: visit.id,
-          room_id: dto.room_id,
-          status: 'ASSIGNED',
-          started_at: new Date(),
-          created_at: new Date(),
-          updated_at: new Date(),
+          client_id: dto.client_id,
+          doctor_id: dto.doctor_id,
+          status: initialStatus,
+          visit_date: dto.visit_date ? new Date(dto.visit_date) : new Date(),
+          description: dto.description,
+          total_amount: 0,
+          paid_amount: 0,
+          debt_amount: 0,
           registered_by: userId,
+          modified_by: userId,
         },
       });
 
-      await this.prisma.room.update({
-        where: { id: dto.room_id },
-        data: { status: 'OCCUPIED', updated_at: new Date() },
-      });
-    }
-
-    // 7. Xizmatlar biriktirish (agar kiritilgan bo'lsa)
-    if (dto.service_ids && dto.service_ids.length > 0) {
-      for (const serviceId of dto.service_ids) {
-        const service = await this.prisma.service.findUnique({
-          where: { id: serviceId },
+      if (dto.room_id) {
+        await this.occupyRoom(tx, dto.room_id);
+        await tx.visitRoom.create({
+          data: {
+            visit_id: visit.id,
+            room_id: dto.room_id,
+            status: initialStatus === 'IN_PROGRESS' ? 'IN_USE' : 'ASSIGNED',
+            started_at: new Date(),
+            registered_by: userId,
+          },
         });
-
-        if (service && !service.deleted_at) {
-          await this.prisma.visitService.create({
-            data: {
-              visit_id: visit.id,
-              service_id: serviceId,
-              price: Number(service.price),
-              quantity: 1,
-              total: Number(service.price),
-              created_at: new Date(),
-              updated_at: new Date(),
-              registered_by: userId,
-            },
-          });
-        }
       }
-    }
 
-    // 8. Visit miqdorlarini qayta hisoblash
-    await this.recalculateVisitAmounts(visit.id);
+      for (const service of services) {
+        await tx.visitService.create({
+          data: {
+            visit_id: visit.id,
+            service_id: service.id,
+            price: service.price,
+            quantity: 1,
+            total: service.price,
+            registered_by: userId,
+          },
+        });
+      }
 
-    // 9. Updated visitni qaytarish
+      await recalculateVisit(tx, visit.id);
+      await updateClientBalance(tx, dto.client_id);
+      return visit.id;
+    });
+
     const updatedVisit = await this.prisma.visit.findUnique({
-      where: { id: visit.id },
+      where: { id: visitId },
       select: visitSelect,
     });
 
@@ -187,8 +165,9 @@ export class VisitsService {
   /**
    * Visitlar ro'yxatini olish (pagination bilan)
    */
-  async findMany(query: any) {
-    const where: any = { deleted_at: null };
+  /** Ro'yxat va eksport uchun umumiy filtr */
+  private buildListWhere(query: any): Prisma.VisitWhereInput {
+    const where: Prisma.VisitWhereInput = { deleted_at: null };
 
     // Client filter
     if (query.client_id) {
@@ -205,13 +184,30 @@ export class VisitsService {
       where.status = query.status;
     }
 
+    // Qidiruv: mijoz ismi yoki telefoni
+    if (query.search && String(query.search).trim()) {
+      const search = String(query.search).trim();
+      where.client = {
+        OR: [
+          { full_name: { contains: search, mode: 'insensitive' } },
+          { phone: { contains: search } },
+        ],
+      };
+    }
+
     // Date range filter
     if (query.date_from || query.date_to) {
       where.visit_date = {
-        gte: query.date_from ? new Date(query.date_from) : undefined,
-        lt: query.date_to ? new Date(new Date(query.date_to).setHours(23, 59, 59, 999)) : undefined,
+        gte: query.date_from ? startOfDay(query.date_from) : undefined,
+        lt: query.date_to ? endOfDay(query.date_to) : undefined,
       };
     }
+
+    return where;
+  }
+
+  async findMany(query: any) {
+    const where = this.buildListWhere(query);
 
     // Pagination
     const page = parseInt(query.page) || 1;
@@ -220,7 +216,8 @@ export class VisitsService {
 
     // Sorting
     const orderBy = {
-      [query.sortBy || 'visit_date']: query.sortOrder || 'desc',
+      [['id', 'visit_date', 'created_at', 'status', 'total_amount', 'debt_amount'].includes(query.sortBy) ? query.sortBy : 'visit_date']:
+        query.sortOrder === 'asc' ? 'asc' : 'desc',
     };
 
     const [data, total] = await Promise.all([
@@ -255,6 +252,52 @@ export class VisitsService {
         hasPrevPage: page > 1,
       },
     };
+  }
+
+  /**
+   * Visitlarni Excel ga eksport (filtrlar findMany bilan bir xil, max 10 000 qator)
+   */
+  async exportAll(query: any): Promise<Buffer> {
+    const where = this.buildListWhere(query);
+    const visits = await this.prisma.visit.findMany({
+      where,
+      orderBy: { visit_date: 'desc' },
+      take: 10_000,
+      select: {
+        ...visitSelect,
+        visit_services: {
+          where: { deleted_at: null },
+          select: { service: { select: { name: true } } },
+        },
+      },
+    });
+    return buildXlsx(
+      'Tashriflar',
+      [
+        { header: 'ID', key: 'id', width: 8 },
+        { header: 'Sana', key: 'date', width: 18 },
+        { header: 'Mijoz', key: 'client', width: 28 },
+        { header: 'Telefon', key: 'phone', width: 16 },
+        { header: 'Shifokor', key: 'doctor', width: 24 },
+        { header: 'Xizmatlar', key: 'services', width: 40 },
+        { header: 'Status', key: 'status', width: 14 },
+        { header: 'Jami', key: 'total', width: 14 },
+        { header: "To'langan", key: 'paid', width: 14 },
+        { header: 'Qarz', key: 'debt', width: 14 },
+      ],
+      visits.map((v) => ({
+        id: v.id,
+        date: v.visit_date ? new Date(v.visit_date).toLocaleString('uz-UZ') : '',
+        client: v.client?.full_name ?? '',
+        phone: v.client?.phone ?? '',
+        doctor: v.doctor?.full_name ?? '',
+        services: v.visit_services.map((vs) => vs.service?.name).filter(Boolean).join(', '),
+        status: v.status,
+        total: Number(v.total_amount),
+        paid: Number(v.paid_amount),
+        debt: Number(v.debt_amount),
+      })),
+    );
   }
 
   /**
@@ -328,32 +371,24 @@ export class VisitsService {
   }
 
   /**
-   * Visit yangilash
+   * Visit yangilash (faqat doctor_id, visit_date, description)
    */
-  async update(id: number, dto: UpdateVisitDto, userId: number = 1) {
-    // 1. Visit mavjudligini tekshirish
+  async update(id: number, dto: UpdateVisitDto, userId: number) {
     const visit = await this.findRaw(id);
 
-    // 2. Doctor mavjudligini tekshirish (agar o'zgarayotgan bo'lsa)
-    if (dto.doctor_id && dto.doctor_id !== visit.doctor_id) {
-      const doctor = await this.prisma.user.findUnique({
-        where: { id: dto.doctor_id },
-        include: { role: true },
-      });
-
-      if (!doctor || doctor.deleted_at || doctor.status !== 'ACTIVE') {
-        throw new NotFoundException('Shifokor topilmadi yoki faol emas');
-      }
-      if (!doctor.role || (doctor.role.name !== 'Doctor' && doctor.role.name !== 'Nurse')) {
-        throw new NotFoundException(`Foydalanuvchi roli "${doctor.role?.name || 'N/A'}" - faqat Doctor yoki Nurse roli tanlash mumkin`);
-      }
+    if (['DONE', 'CANCELLED', 'NO_SHOW'].includes(visit.status)) {
+      throw new BadRequestException("Yakunlangan yoki bekor qilingan visitni tahrirlab bo'lmaydi");
     }
 
-    // 3. Visit yangilash
+    if (dto.doctor_id && dto.doctor_id !== visit.doctor_id) {
+      await this.assertDoctor(dto.doctor_id);
+    }
+
     const updated = await this.prisma.visit.update({
       where: { id },
       data: {
-        ...dto,
+        doctor_id: dto.doctor_id,
+        description: dto.description,
         visit_date: dto.visit_date ? new Date(dto.visit_date) : undefined,
         updated_at: new Date(),
         modified_by: userId,
@@ -369,29 +404,18 @@ export class VisitsService {
   }
 
   /**
-   * Visit status o'zgartirish
+   * Visit status o'zgartirish (state machine §4.2)
    */
-  async updateStatus(id: number, dto: UpdateVisitStatusDto, userId: number = 1) {
-    // 1. Visit mavjudligini tekshirish
-    const visit = await this.findRaw(id);
+  async updateStatus(id: number, dto: UpdateVisitStatusDto, userId: number) {
+    const target = dto.status as VisitStatus;
 
-    // 2. Status o'zgarish qoidalarini tekshirish
-    const allStatuses = ['SCHEDULED', 'IN_PROGRESS', 'COMPLETED', 'DONE', 'CANCELLED', 'NO_SHOW'];
-
-    if (!allStatuses.includes(dto.status)) {
-      throw new BadRequestException(`Noto'g'ri status: ${dto.status}`);
-    }
-
-    // 3. Status yangilash
-    const updated = await this.prisma.visit.update({
-      where: { id },
-      data: {
-        status: dto.status,
-        updated_at: new Date(),
-        modified_by: userId,
-      },
-      select: visitSelect,
+    await this.prisma.$transaction(async (tx) => {
+      const visit = await lockVisit(tx, id);
+      assertTransition(visit.status, target);
+      await this.applyStatus(tx, visit, target, userId);
     });
+
+    const updated = await this.prisma.visit.findUnique({ where: { id }, select: visitSelect });
 
     return {
       success: true,
@@ -411,55 +435,51 @@ export class VisitsService {
     return row;
   }
 
+  /** Visitga xizmat qo'shish/o'zgartirish mumkin bo'lgan statuslar */
+  private assertEditable(visit: Visit) {
+    if (!['SCHEDULED', 'IN_PROGRESS'].includes(visit.status)) {
+      throw new BadRequestException("Xizmatlarni faqat SCHEDULED yoki IN_PROGRESS visitda o'zgartirish mumkin");
+    }
+  }
+
   /**
    * Visitga xizmat qo'shish
    */
-  async addService(visitId: number, dto: AddVisitServiceDto, userId: number = 1) {
-    // 1. Visit mavjudligini tekshirish
-    const visit = await this.findRaw(visitId);
-
-    // 2. Visit status tekshirish (faqat SCHEDULED yoki IN_PROGRESS)
-    if (!['SCHEDULED', 'IN_PROGRESS'].includes(visit.status)) {
-      throw new BadRequestException('Visit status xizmat qo\'shish uchun emas');
-    }
-
-    // 3. Service mavjudligini tekshirish
+  async addService(visitId: number, dto: AddVisitServiceDto, userId: number) {
     const service = await this.prisma.service.findUnique({
       where: { id: dto.service_id },
     });
 
-    if (!service || service.deleted_at) {
-      throw new NotFoundException('Xizmat topilmadi');
+    if (!service || service.deleted_at || service.status !== 'ACTIVE') {
+      throw new NotFoundException('Xizmat topilmadi yoki faol emas');
     }
 
-    // 4. VisitService yaratish
-    const quantity = dto.quantity || 1;
-    const price = dto.price || Number(service.price);
-    const total = price * quantity;
+    const visitService = await this.prisma.$transaction(async (tx) => {
+      const visit = await lockVisit(tx, visitId);
+      this.assertEditable(visit);
 
-    const visitService = await this.prisma.visitService.create({
-      data: {
-        visit_id: visitId,
-        service_id: dto.service_id,
-        price: price,
-        quantity: quantity,
-        total: total,
-        created_at: new Date(),
-        updated_at: new Date(),
-        registered_by: userId,
-      },
-      include: {
-        service: {
-          select: {
-            id: true,
-            name: true,
-          },
+      const quantity = dto.quantity ?? 1;
+      // price = 0 (bepul xizmat) ham ruxsat etiladi
+      const price = dto.price !== undefined ? new Prisma.Decimal(dto.price) : service.price;
+
+      const created = await tx.visitService.create({
+        data: {
+          visit_id: visitId,
+          service_id: dto.service_id,
+          price,
+          quantity,
+          total: price.mul(quantity),
+          registered_by: userId,
         },
-      },
-    });
+        include: {
+          service: { select: { id: true, name: true } },
+        },
+      });
 
-    // 5. Visit total_amount yangilash
-    await this.recalculateVisitAmounts(visitId);
+      await recalculateVisit(tx, visitId);
+      await updateClientBalance(tx, visit.client_id);
+      return created;
+    });
 
     return {
       success: true,
@@ -469,60 +489,102 @@ export class VisitsService {
   }
 
   /**
-   * Visitga xona ajratish
+   * Visit xizmatini tahrirlash (miqdor/narx)
    */
-  async assignRoom(visitId: number, dto: AssignVisitRoomDto, userId: number = 1) {
-    // 1. Visit mavjudligini tekshirish
-    const visit = await this.findRaw(visitId);
+  async updateService(visitId: number, visitServiceId: number, dto: UpdateVisitServiceDto, userId: number) {
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const visit = await lockVisit(tx, visitId);
+      this.assertEditable(visit);
 
-    // 2. Xona topish (agar room_id kiritilgan bo'lmasa, AVAILABLE xonani topish)
-    let roomId = dto.room_id;
+      const line = await tx.visitService.findFirst({
+        where: { id: visitServiceId, visit_id: visitId, deleted_at: null },
+      });
+      if (!line) throw new NotFoundException('Visit xizmati topilmadi');
 
-    if (!roomId) {
-      const availableRoom = await this.prisma.room.findFirst({
-        where: {
-          status: 'AVAILABLE',
-          record_status: 'ACTIVE',
-          deleted_at: null,
-        },
+      const quantity = dto.quantity ?? line.quantity;
+      const price = dto.price !== undefined ? new Prisma.Decimal(dto.price) : line.price;
+
+      const row = await tx.visitService.update({
+        where: { id: visitServiceId },
+        data: { quantity, price, total: price.mul(quantity), modified_by: userId },
+        include: { service: { select: { id: true, name: true } } },
       });
 
-      if (!availableRoom) {
-        throw new BadRequestException('Bo\'sh xona topilmadi');
-      }
-
-      roomId = availableRoom.id;
-    }
-
-    // 3. VisitRoom yaratish
-    const visitRoom = await this.prisma.visitRoom.create({
-      data: {
-        visit_id: visitId,
-        room_id: roomId,
-        status: 'ASSIGNED',
-        started_at: dto.started_at ? new Date(dto.started_at) : new Date(),
-        created_at: new Date(),
-        updated_at: new Date(),
-        registered_by: userId,
-      },
-      include: {
-        room: {
-          select: {
-            id: true,
-            name: true,
-            room_number: true,
-          },
-        },
-      },
+      await recalculateVisit(tx, visitId);
+      await updateClientBalance(tx, visit.client_id);
+      return row;
     });
 
-    // 4. Room status yangilash (OCCUPIED)
-    await this.prisma.room.update({
-      where: { id: roomId },
-      data: {
-        status: 'OCCUPIED',
-        updated_at: new Date(),
-      },
+    return { success: true, message: 'Visit xizmati yangilandi', data: updated };
+  }
+
+  /**
+   * Visit xizmatini o'chirish (soft delete)
+   */
+  async removeService(visitId: number, visitServiceId: number, userId: number) {
+    await this.prisma.$transaction(async (tx) => {
+      const visit = await lockVisit(tx, visitId);
+      this.assertEditable(visit);
+
+      const line = await tx.visitService.findFirst({
+        where: { id: visitServiceId, visit_id: visitId, deleted_at: null },
+      });
+      if (!line) throw new NotFoundException('Visit xizmati topilmadi');
+
+      await tx.visitService.update({
+        where: { id: visitServiceId },
+        data: { deleted_at: new Date(), modified_by: userId },
+      });
+
+      const recalculated = await recalculateVisit(tx, visitId);
+      if (recalculated.debt_amount.lt(0)) {
+        throw new BadRequestException(
+          "Xizmatni o'chirib bo'lmaydi: to'langan summa yangi jami summadan oshib ketadi. Avval to'lovni qaytaring",
+        );
+      }
+      await updateClientBalance(tx, visit.client_id);
+    });
+
+    return { success: true, message: "Visit xizmati o'chirildi", data: null };
+  }
+
+  /**
+   * Visitga xona ajratish
+   */
+  async assignRoom(visitId: number, dto: AssignVisitRoomDto, userId: number) {
+    const visitRoom = await this.prisma.$transaction(async (tx) => {
+      const visit = await lockVisit(tx, visitId);
+      if (!['SCHEDULED', 'IN_PROGRESS'].includes(visit.status)) {
+        throw new BadRequestException('Bu statusdagi visitga xona ajratib bo\'lmaydi');
+      }
+
+      let roomId = dto.room_id;
+      if (!roomId) {
+        const availableRoom = await tx.room.findFirst({
+          where: { status: 'AVAILABLE', record_status: 'ACTIVE', deleted_at: null },
+          orderBy: { id: 'asc' },
+        });
+        if (!availableRoom) {
+          throw new BadRequestException('Bo\'sh xona topilmadi');
+        }
+        roomId = availableRoom.id;
+      }
+
+      // Xona AVAILABLE bo'lsagina band qilinadi (atomik)
+      await this.occupyRoom(tx, roomId);
+
+      return tx.visitRoom.create({
+        data: {
+          visit_id: visitId,
+          room_id: roomId,
+          status: visit.status === 'IN_PROGRESS' ? 'IN_USE' : 'ASSIGNED',
+          started_at: dto.started_at ? new Date(dto.started_at) : new Date(),
+          registered_by: userId,
+        },
+        include: {
+          room: { select: { id: true, name: true, room_number: true } },
+        },
+      });
     });
 
     return {
@@ -533,11 +595,28 @@ export class VisitsService {
   }
 
   /**
+   * Visit xonasini bo'shatish
+   */
+  async releaseRoom(visitId: number, visitRoomId: number, userId: number) {
+    await this.prisma.$transaction(async (tx) => {
+      await lockVisit(tx, visitId);
+      const vr = await tx.visitRoom.findFirst({
+        where: { id: visitRoomId, visit_id: visitId, deleted_at: null },
+      });
+      if (!vr) throw new NotFoundException('Visit xonasi topilmadi');
+      if (vr.status === 'COMPLETED') throw new BadRequestException("Xona allaqachon bo'shatilgan");
+      await this.releaseVisitRooms(tx, visitId, userId, visitRoomId);
+    });
+
+    return { success: true, message: "Xona bo'shatildi", data: null };
+  }
+
+  /**
    * Visitga tavsiya biriktirish
    */
-  async linkReferral(visitId: number, dto: LinkVisitReferralDto, userId: number = 1) {
+  async linkReferral(visitId: number, dto: LinkVisitReferralDto, userId: number) {
     // 1. Visit mavjudligini tekshirish
-    const visit = await this.findRaw(visitId);
+    await this.findRaw(visitId);
 
     // 2. Referral mavjudligini tekshirish
     const referral = await this.prisma.referral.findUnique({
@@ -565,8 +644,6 @@ export class VisitsService {
       data: {
         visit_id: visitId,
         referral_id: dto.referral_id,
-        created_at: new Date(),
-        updated_at: new Date(),
         registered_by: userId,
       },
       include: {
@@ -588,57 +665,40 @@ export class VisitsService {
   }
 
   /**
+   * Visitdan tavsiyani ajratish
+   */
+  async unlinkReferral(visitId: number, visitReferralId: number, userId: number) {
+    await this.findRaw(visitId);
+    const vr = await this.prisma.visitReferral.findFirst({
+      where: { id: visitReferralId, visit_id: visitId, deleted_at: null },
+    });
+    if (!vr) throw new NotFoundException('Visit tavsiyasi topilmadi');
+
+    await this.prisma.visitReferral.update({
+      where: { id: visitReferralId },
+      data: { deleted_at: new Date(), modified_by: userId },
+    });
+
+    return { success: true, message: 'Tavsiya visitdan ajratildi', data: null };
+  }
+
+  /**
    * Visit yakunlash
    */
-  async complete(visitId: number, userId: number = 1) {
-    // 1. Visit mavjudligini tekshirish
-    const visit = await this.findRaw(visitId);
+  async complete(visitId: number, userId: number) {
+    await this.prisma.$transaction(async (tx) => {
+      const visit = await lockVisit(tx, visitId);
+      if (visit.status === 'COMPLETED' || visit.status === 'DONE') {
+        throw new BadRequestException('Visit allaqachon yakunlangan');
+      }
+      assertTransition(visit.status, 'COMPLETED');
+      await this.applyStatus(tx, visit, 'COMPLETED', userId);
+    });
 
-    // 2. Status tekshirish
-    if (visit.status === 'COMPLETED' || visit.status === 'DONE') {
-      throw new BadRequestException('Visit allaqachon yakunlangan');
-    }
-
-    // 3. Visit miqdorlarini qayta hisoblash
-    await this.recalculateVisitAmounts(visitId);
-
-    // 4. Visit status COMPLETED ga o'zgartirish
-    const updatedVisit = await this.prisma.visit.update({
+    const updatedVisit = await this.prisma.visit.findUnique({
       where: { id: visitId },
-      data: {
-        status: 'COMPLETED',
-        updated_at: new Date(),
-        modified_by: userId,
-      },
       select: visitSelect,
     });
-
-    // 5. VisitRoom status COMPLETED ga o'zgartirish va Room bo'shatish
-    await this.prisma.visitRoom.updateMany({
-      where: { visit_id: visitId, deleted_at: null },
-      data: {
-        status: 'COMPLETED',
-        ended_at: new Date(),
-        updated_at: new Date(),
-      },
-    });
-
-    // 6. Room status AVAILABLE ga qaytarish
-    const visitRooms = await this.prisma.visitRoom.findMany({
-      where: { visit_id: visitId },
-      select: { room_id: true },
-    });
-
-    const roomIds = visitRooms.map(r => r.room_id).filter(Boolean) as number[];
-    if (roomIds.length > 0) {
-      await this.prisma.room.updateMany({
-        where: { id: { in: roomIds } },
-        data: {
-          status: 'AVAILABLE',
-          updated_at: new Date(),
-        },
-      });
-    }
 
     return {
       success: true,
@@ -650,66 +710,34 @@ export class VisitsService {
   /**
    * Visit to'lov yaratish
    */
-  async createPayment(visitId: number, dto: CreateVisitPaymentDto, userId: number = 1) {
-    // 1. Visit mavjudligini tekshirish
-    const visit = await this.findRaw(visitId);
+  async createPayment(visitId: number, dto: CreateVisitPaymentDto, userId: number) {
+    const payment = await this.prisma.$transaction(async (tx) => {
+      // Visit qatori bloklanadi — parallel to'lovlar qarzdan oshib ketmaydi
+      await lockVisit(tx, visitId);
+      const fresh = await recalculateVisit(tx, visitId);
+      assertPayable(fresh, dto.amount);
 
-    // 2. Joriy qarzni qayta hisoblash (ClientPaid ham hisobga olinadi)
-    await this.recalculateVisitAmounts(visitId);
-    const freshVisit = await this.findRaw(visitId);
-    const currentDebt = Number(freshVisit.debt_amount);
-
-    if (currentDebt <= 0) {
-      throw new BadRequestException('Visit to\'liq to\'langan, qarz qolmagan');
-    }
-    if (dto.amount > currentDebt) {
-      throw new BadRequestException(`To'lov summasi qarzdan oshmasligi kerak. Joriy qarz: ${currentDebt} so'm`);
-    }
-
-    // 3. Payment yaratish
-    const payment = await this.prisma.payment.create({
-      data: {
-        visit_id: visitId,
-        client_id: visit.client_id,
-        user_id: userId,
-        amount: dto.amount,
-        payment_type: 'INCOME',
-        description: dto.description,
-        payment_date: new Date(),
-        created_at: new Date(),
-        updated_at: new Date(),
-        registered_by: userId,
-      },
-      include: {
-        visit: {
-          select: {
-            id: true,
-            total_amount: true,
-          },
-        },
-      },
-    });
-
-    // 4. Visit miqdorlarini qayta hisoblash
-    await this.recalculateVisitAmounts(visitId);
-
-    // 5. Client balance yangilash
-    await this.updateClientBalance(Number(visit.client_id));
-
-    // 6. Agar to'liq to'langan bo'lsa, Visit status DONE ga o'zgartirish
-    const updatedVisit = await this.prisma.visit.findUnique({
-      where: { id: visitId },
-    });
-
-    if (updatedVisit && Number(updatedVisit.debt_amount) <= 0 && updatedVisit.status === 'COMPLETED') {
-      await this.prisma.visit.update({
-        where: { id: visitId },
+      const created = await tx.payment.create({
         data: {
-          status: 'DONE',
-          updated_at: new Date(),
+          visit_id: visitId,
+          client_id: fresh.client_id,
+          user_id: userId,
+          amount: dto.amount,
+          payment_type: 'INCOME',
+          description: dto.description,
+          payment_date: new Date(),
+          registered_by: userId,
+        },
+        include: {
+          visit: { select: { id: true, total_amount: true } },
         },
       });
-    }
+
+      // Qayta hisoblash: to'liq to'langan COMPLETED visit avtomatik DONE bo'ladi
+      await recalculateVisit(tx, visitId);
+      await updateClientBalance(tx, fresh.client_id);
+      return created;
+    });
 
     return {
       success: true,
@@ -719,23 +747,37 @@ export class VisitsService {
   }
 
   /**
-   * Visit bekor qilish (Soft Delete)
+   * Visitni o'chirish (Soft Delete)
+   * To'lovi bor visit o'chirilmaydi — avval to'lovlarni o'chirish/qaytarish kerak.
    */
-  async remove(visitId: number, userId: number = 1) {
-    // 1. Visit mavjudligini tekshirish
-    await this.findRaw(visitId);
+  async remove(visitId: number, userId: number) {
+    await this.prisma.$transaction(async (tx) => {
+      const visit = await lockVisit(tx, visitId);
 
-    // 2. Soft Delete
-    const deleted = await this.prisma.visit.update({
-      where: { id: visitId },
-      data: {
-        status: 'CANCELLED',
-        deleted_at: new Date(),
-        modified_by: userId,
-        updated_at: new Date(),
-      },
-      select: visitSelect,
+      const [payments, prepaid] = await Promise.all([
+        tx.payment.count({ where: { visit_id: visitId, deleted_at: null } }),
+        tx.clientPaid.count({ where: { visit_id: visitId, deleted_at: null } }),
+      ]);
+      if (payments + prepaid > 0) {
+        throw new BadRequestException(
+          "Bu visitda to'lovlar bor. Visitni o'chirish o'rniga bekor qiling yoki avval to'lovlarni o'chiring",
+        );
+      }
+
+      await this.releaseVisitRooms(tx, visitId, userId);
+      await tx.visit.update({
+        where: { id: visitId },
+        data: {
+          status: 'CANCELLED',
+          deleted_at: new Date(),
+          modified_by: userId,
+          updated_at: new Date(),
+        },
+      });
+      await updateClientBalance(tx, visit.client_id);
     });
+
+    const deleted = await this.prisma.visit.findUnique({ where: { id: visitId }, select: visitSelect });
 
     return {
       success: true,
@@ -813,75 +855,111 @@ export class VisitsService {
     };
   }
 
-  /**
-   * Visit miqdorlarini qayta hisoblash
-   */
-  private async recalculateVisitAmounts(visitId: number): Promise<void> {
-    const [services, payments, clientPaid] = await Promise.all([
-      this.prisma.visitService.aggregate({
-        where: { visit_id: visitId, deleted_at: null },
-        _sum: { total: true },
-      }),
-      this.prisma.payment.aggregate({
-        where: { visit_id: visitId, deleted_at: null, payment_type: 'INCOME' },
-        _sum: { amount: true },
-      }),
-      this.prisma.clientPaid.aggregate({
-        where: { visit_id: visitId, deleted_at: null },
-        _sum: { amount: true },
-      }),
-    ]);
+  // ----------------------------------------------------------------
+  // Helpers
+  // ----------------------------------------------------------------
 
-    const total_amount = Number(services._sum.total || 0);
-    const paid_amount = Number(payments._sum.amount || 0) + Number(clientPaid._sum.amount || 0);
-    const debt_amount = total_amount - paid_amount;
-
-    // Visit yangilash
-    await this.prisma.visit.update({
-      where: { id: visitId },
-      data: {
-        total_amount,
-        paid_amount,
-        debt_amount,
-        updated_at: new Date(),
-      },
+  private async assertDoctor(doctorId: number) {
+    const doctor = await this.prisma.user.findUnique({
+      where: { id: doctorId },
+      include: { role: true },
     });
+
+    if (!doctor || doctor.deleted_at || doctor.status !== 'ACTIVE') {
+      throw new NotFoundException('Shifokor topilmadi yoki faol emas');
+    }
+    if (!doctor.role || (doctor.role.name !== 'Doctor' && doctor.role.name !== 'Nurse')) {
+      throw new BadRequestException(
+        `Foydalanuvchi roli "${doctor.role?.name || 'N/A'}" - faqat Doctor yoki Nurse roli tanlash mumkin`,
+      );
+    }
   }
 
   /**
-   * Client balance ni yangilash
+   * Statusni qo'llash va yon ta'sirlar:
+   * - IN_PROGRESS: xonalar IN_USE
+   * - COMPLETED: xonalar bo'shatiladi, qarz 0 bo'lsa avtomatik DONE
+   * - DONE: faqat qarz ≤ 0
+   * - CANCELLED / NO_SHOW: xonalar bo'shatiladi, mijoz balansi qayta hisoblanadi
    */
-  private async updateClientBalance(clientId: number): Promise<void> {
-    // Barcha visitlarning debt_amount yig'indisi
-    const visits = await this.prisma.visit.aggregate({
-      where: { client_id: clientId, deleted_at: null },
-      _sum: { debt_amount: true },
+  private async applyStatus(tx: Tx, visit: Visit, target: VisitStatus, userId: number) {
+    if (target === 'DONE') {
+      const fresh = await recalculateVisit(tx, visit.id);
+      if (fresh.debt_amount.gt(0)) {
+        throw new BadRequestException(
+          `Visit to'liq to'lanmagan. Qarz: ${fresh.debt_amount.toFixed(0)} so'm`,
+        );
+      }
+    }
+
+    await tx.visit.update({
+      where: { id: visit.id },
+      data: { status: target, modified_by: userId, updated_at: new Date() },
     });
 
-    // Barcha ClientPaid yozuvlarining amount yig'indisi
-    const clientPaid = await this.prisma.clientPaid.aggregate({
-      where: { client_id: clientId, deleted_at: null },
-      _sum: { amount: true },
+    if (target === 'IN_PROGRESS') {
+      await tx.visitRoom.updateMany({
+        where: { visit_id: visit.id, deleted_at: null, status: 'ASSIGNED' },
+        data: { status: 'IN_USE', updated_at: new Date() },
+      });
+    }
+
+    if (target === 'COMPLETED' || target === 'CANCELLED' || target === 'NO_SHOW') {
+      await this.releaseVisitRooms(tx, visit.id, userId);
+    }
+
+    // COMPLETED → (qarz 0 bo'lsa) DONE avtomatik; balans bekor qilishda o'zgaradi
+    await recalculateVisit(tx, visit.id);
+    await updateClientBalance(tx, visit.client_id);
+  }
+
+  /**
+   * Xonani band qilish: faqat AVAILABLE + ACTIVE xona (atomik shartli update)
+   */
+  private async occupyRoom(tx: Tx, roomId: number) {
+    const res = await tx.room.updateMany({
+      where: { id: roomId, status: 'AVAILABLE', record_status: 'ACTIVE', deleted_at: null },
+      data: { status: 'OCCUPIED', updated_at: new Date() },
     });
+    if (res.count === 0) {
+      const room = await tx.room.findUnique({ where: { id: roomId } });
+      if (!room || room.deleted_at || room.record_status !== 'ACTIVE') {
+        throw new NotFoundException('Xona topilmadi');
+      }
+      throw new BadRequestException(`Xona bo'sh emas (holati: ${room.status})`);
+    }
+  }
 
-    // Barcha Payment (INCOME) yozuvlarining amount yig'indisi
-    const payments = await this.prisma.payment.aggregate({
-      where: { client_id: clientId, deleted_at: null, payment_type: 'INCOME' },
-      _sum: { amount: true },
-    });
-
-    const totalDebt = Number(visits._sum.debt_amount || 0);
-    const totalPrepaid = Number(clientPaid._sum.amount || 0);
-    const totalPaid = Number(payments._sum.amount || 0);
-    const balance = totalPrepaid + totalPaid - totalDebt;
-
-    // Client yangilash
-    await this.prisma.client.update({
-      where: { id: clientId },
-      data: {
-        balance,
-        updated_at: new Date(),
+  /**
+   * Visitning aktiv xonalarini yakunlaydi. Xona boshqa aktiv visitda bo'lmasa AVAILABLE qilinadi.
+   */
+  private async releaseVisitRooms(tx: Tx, visitId: number, userId: number, onlyVisitRoomId?: number) {
+    const active = await tx.visitRoom.findMany({
+      where: {
+        visit_id: visitId,
+        deleted_at: null,
+        status: { in: ['ASSIGNED', 'IN_USE'] },
+        ...(onlyVisitRoomId ? { id: onlyVisitRoomId } : {}),
       },
     });
+    if (active.length === 0) return;
+
+    await tx.visitRoom.updateMany({
+      where: { id: { in: active.map((r) => r.id) } },
+      data: { status: 'COMPLETED', ended_at: new Date(), updated_at: new Date(), modified_by: userId },
+    });
+
+    const roomIds = [...new Set(active.map((r) => r.room_id).filter((id): id is number => !!id))];
+    for (const roomId of roomIds) {
+      const stillUsed = await tx.visitRoom.count({
+        where: { room_id: roomId, deleted_at: null, status: { in: ['ASSIGNED', 'IN_USE'] } },
+      });
+      if (stillUsed === 0) {
+        await tx.room.updateMany({
+          where: { id: roomId, status: 'OCCUPIED' },
+          data: { status: 'AVAILABLE', updated_at: new Date() },
+        });
+      }
+    }
   }
 }

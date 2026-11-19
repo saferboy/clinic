@@ -9,7 +9,7 @@ import {
   Post,
   Query,
   Req,
-  UseGuards,
+  Res,
 } from '@nestjs/common';
 import {
   ApiTags,
@@ -17,21 +17,20 @@ import {
   ApiQuery,
   ApiOperation,
 } from '@nestjs/swagger';
-import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
-import { RolesGuard } from '../../common/guards/roles.guard';
 import { Permissions } from '../../common/decorators/permissions.decorator';
 import { PaymentsService } from './payments.service';
+import { sendXlsx } from '../../common/utils/excel.util';
 import { CreatePaymentDto } from './dto/create-payment.dto';
 import { CreateClientPaidDto } from './dto/create-client-paid.dto';
 import { CreateOtherPaidGroupDto, UpdateOtherPaidGroupDto } from './dto/create-other-paid-group.dto';
 import { CreateOtherPaidDto } from './dto/create-other-paid.dto';
+import { ApplyAdvanceDto } from './dto/apply-advance.dto';
 
 // ----------------------------------------------------------------
 // /payments
 // ----------------------------------------------------------------
 @ApiTags('payments')
 @ApiBearerAuth('bearer')
-@UseGuards(JwtAuthGuard, RolesGuard)
 @Controller('payments')
 export class PaymentsController {
   constructor(private readonly paymentsService: PaymentsService) {}
@@ -61,6 +60,13 @@ export class PaymentsController {
     return this.paymentsService.findPayments(query);
   }
 
+  @Get('export')
+  @Permissions('payment:read')
+  @ApiOperation({ summary: "To'lovlarni Excel ga eksport" })
+  async export(@Query() query: any, @Res() res: any) {
+    sendXlsx(res, await this.paymentsService.exportPayments(query), 'tolovlar.xlsx');
+  }
+
   @Get(':id')
   @Permissions('payment:read')
   @ApiOperation({ summary: "To'lovni ID bo'yicha olish" })
@@ -72,15 +78,15 @@ export class PaymentsController {
   @Permissions('payment:create')
   @ApiOperation({ summary: "Yangi to'lov yaratish" })
   createPayment(@Body() dto: CreatePaymentDto, @Req() req: any) {
-    const userId = req.user?.id || req.user?.sub || 1;
+    const userId = req.user.id;
     return this.paymentsService.createPayment(dto, userId);
   }
 
   @Delete(':id')
   @Permissions('payment:delete')
   @ApiOperation({ summary: "To'lovni o'chirish (soft delete)" })
-  removePayment(@Param('id', ParseIntPipe) id: number) {
-    return this.paymentsService.removePayment(id);
+  removePayment(@Param('id', ParseIntPipe) id: number, @Req() req: any) {
+    return this.paymentsService.removePayment(id, req.user.id);
   }
 }
 
@@ -89,7 +95,6 @@ export class PaymentsController {
 // ----------------------------------------------------------------
 @ApiTags('client-paid')
 @ApiBearerAuth('bearer')
-@UseGuards(JwtAuthGuard, RolesGuard)
 @Controller('client-paid')
 export class ClientPaidController {
   constructor(private readonly paymentsService: PaymentsService) {}
@@ -98,8 +103,15 @@ export class ClientPaidController {
   @Permissions('payment:create')
   @ApiOperation({ summary: "Mijoz to'lovi yaratish" })
   createClientPaid(@Body() dto: CreateClientPaidDto, @Req() req: any) {
-    const userId = req.user?.id || req.user?.sub || 1;
+    const userId = req.user.id;
     return this.paymentsService.createClientPaid(dto, userId);
+  }
+
+  @Post('apply-advance')
+  @Permissions('payment:create')
+  @ApiOperation({ summary: "Mijoz avansini visit qarziga yo'naltirish" })
+  applyAdvance(@Body() dto: ApplyAdvanceDto, @Req() req: any) {
+    return this.paymentsService.applyAdvanceToVisit(dto.client_id, dto.visit_id, dto.amount, req.user.id);
   }
 
   @Get()
@@ -118,8 +130,8 @@ export class ClientPaidController {
   @Delete(':id')
   @Permissions('payment:delete')
   @ApiOperation({ summary: "Mijoz to'lovini o'chirish (soft delete)" })
-  removeClientPaid(@Param('id', ParseIntPipe) id: number) {
-    return this.paymentsService.removeClientPaid(id);
+  removeClientPaid(@Param('id', ParseIntPipe) id: number, @Req() req: any) {
+    return this.paymentsService.removeClientPaid(id, req.user.id);
   }
 }
 
@@ -128,7 +140,6 @@ export class ClientPaidController {
 // ----------------------------------------------------------------
 @ApiTags('other-paid-groups')
 @ApiBearerAuth('bearer')
-@UseGuards(JwtAuthGuard, RolesGuard)
 @Controller('other-paid-groups')
 export class OtherPaidGroupsController {
   constructor(private readonly paymentsService: PaymentsService) {}
@@ -144,7 +155,7 @@ export class OtherPaidGroupsController {
   @Permissions('payment:create')
   @ApiOperation({ summary: 'Yangi guruh yaratish' })
   createOtherPaidGroup(@Body() dto: CreateOtherPaidGroupDto, @Req() req: any) {
-    const userId = req.user?.id || req.user?.sub || 1;
+    const userId = req.user.id;
     return this.paymentsService.createOtherPaidGroup(dto, userId);
   }
 
@@ -156,15 +167,15 @@ export class OtherPaidGroupsController {
     @Body() dto: UpdateOtherPaidGroupDto,
     @Req() req: any,
   ) {
-    const userId = req.user?.id || req.user?.sub || 1;
+    const userId = req.user.id;
     return this.paymentsService.updateOtherPaidGroup(id, dto, userId);
   }
 
   @Delete(':id')
   @Permissions('payment:delete')
   @ApiOperation({ summary: "Guruhni o'chirish (soft delete)" })
-  removeOtherPaidGroup(@Param('id', ParseIntPipe) id: number) {
-    return this.paymentsService.removeOtherPaidGroup(id);
+  removeOtherPaidGroup(@Param('id', ParseIntPipe) id: number, @Req() req: any) {
+    return this.paymentsService.removeOtherPaidGroup(id, req.user.id);
   }
 }
 
@@ -173,7 +184,6 @@ export class OtherPaidGroupsController {
 // ----------------------------------------------------------------
 @ApiTags('other-paid')
 @ApiBearerAuth('bearer')
-@UseGuards(JwtAuthGuard, RolesGuard)
 @Controller('other-paid')
 export class OtherPaidController {
   constructor(private readonly paymentsService: PaymentsService) {}
@@ -195,14 +205,14 @@ export class OtherPaidController {
   @Permissions('payment:create')
   @ApiOperation({ summary: "Yangi boshqa to'lov yaratish" })
   createOtherPaid(@Body() dto: CreateOtherPaidDto, @Req() req: any) {
-    const userId = req.user?.id || req.user?.sub || 1;
+    const userId = req.user.id;
     return this.paymentsService.createOtherPaid(dto, userId);
   }
 
   @Delete(':id')
   @Permissions('payment:delete')
   @ApiOperation({ summary: "Boshqa to'lovni o'chirish (soft delete)" })
-  removeOtherPaid(@Param('id', ParseIntPipe) id: number) {
-    return this.paymentsService.removeOtherPaid(id);
+  removeOtherPaid(@Param('id', ParseIntPipe) id: number, @Req() req: any) {
+    return this.paymentsService.removeOtherPaid(id, req.user.id);
   }
 }

@@ -9,6 +9,7 @@ import {
 import * as ExcelJS from 'exceljs';
 import { Prisma, Client } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
+import { computeClientBalance } from '../../common/finance/visit-finance';
 import { CreateClientDto } from './dto/create-client.dto';
 import { UpdateClientDto } from './dto/update-client.dto';
 
@@ -81,7 +82,7 @@ export class ClientsService {
   /**
    * Yangi mijoz yaratish
    */
-  async create(dto: CreateClientDto, userId: number = 1) {
+  async create(dto: CreateClientDto, userId: number) {
     // 1. Phone formatini tekshirish va normalizatsiya
     const normalizedPhone = this.normalizePhone(dto.phone);
 
@@ -169,9 +170,10 @@ export class ClientsService {
   async findMany(query: any) {
     const where: any = { deleted_at: null };
 
-    // Phone filter
+    // Phone filter — qisman raqam bo'yicha ham qidiradi (masalan "90123")
     if (query.phone) {
-      where.phone = this.normalizePhone(query.phone);
+      const digits = String(query.phone).replace(/\D/g, '');
+      if (digits) where.phone = { contains: digits };
     }
 
     // Full name search
@@ -219,7 +221,8 @@ export class ClientsService {
 
     // Sorting
     const orderBy = {
-      [query.sortBy || 'created_at']: query.sortOrder || 'desc',
+      [['id', 'full_name', 'phone', 'created_at', 'updated_at', 'balance', 'date_of_birth'].includes(query.sortBy) ? query.sortBy : 'created_at']:
+        query.sortOrder === 'asc' ? 'asc' : 'desc',
     };
 
     const [data, total] = await Promise.all([
@@ -306,10 +309,8 @@ export class ClientsService {
 
     // Phone search
     if (query.phone) {
-      const normalizedPhone = this.normalizePhone(query.phone);
-      where.phone = {
-        contains: normalizedPhone.replace('+', ''),
-      };
+      const digits = String(query.phone).replace(/\D/g, '');
+      if (digits) where.phone = { contains: digits };
     }
 
     // Full name search
@@ -410,7 +411,7 @@ export class ClientsService {
   /**
    * Mijozni yangilash
    */
-  async update(id: number, dto: UpdateClientDto, userId: number = 1) {
+  async update(id: number, dto: UpdateClientDto, userId: number) {
     // 1. Mijoz mavjudligini tekshirish
     const client = await this.findRaw(id);
 
@@ -475,7 +476,9 @@ export class ClientsService {
       where: { id },
       data: {
         ...dto,
-        date_of_birth: dto.date_of_birth ? new Date(dto.date_of_birth) : undefined,
+        // null — sanani tozalash, undefined — o'zgartirmaslik
+        date_of_birth:
+          dto.date_of_birth === null ? null : dto.date_of_birth ? new Date(dto.date_of_birth) : undefined,
         updated_at: new Date(),
         modified_by: userId,
       },
@@ -492,7 +495,7 @@ export class ClientsService {
   /**
    * Mijozni o'chirish (Soft Delete)
    */
-  async remove(id: number, userId: number = 1) {
+  async remove(id: number, userId: number) {
     // 1. Mijoz mavjudligini tekshirish
     await this.findRaw(id);
 
@@ -505,12 +508,21 @@ export class ClientsService {
       where: { client_id: id, deleted_at: null },
     });
 
-    // 3. Warning log (agar bog'liq yozuvlar bo'lsa)
-    if (visitCount > 0 || paymentCount > 0) {
-      console.warn(
-        `Client ${id} has ${visitCount} visits and ${paymentCount} payments. These records will remain but client will be inactive.`,
-      );
+    // 3. Ochiq visiti yoki qarzi bor mijoz o'chirilmaydi (tarix saqlanadi)
+    const [openVisits, client] = await Promise.all([
+      this.prisma.visit.count({
+        where: { client_id: id, deleted_at: null, status: { in: ['SCHEDULED', 'IN_PROGRESS'] } },
+      }),
+      this.prisma.client.findUnique({ where: { id }, select: { balance: true } }),
+    ]);
+    if (openVisits > 0) {
+      throw new BadRequestException(`Mijozning ${openVisits} ta ochiq visiti bor`);
     }
+    if (client && Number(client.balance) < 0) {
+      throw new BadRequestException("Mijozning qarzi bor. Avval qarzni yoping");
+    }
+    void visitCount;
+    void paymentCount;
 
     // 4. Soft Delete
     const deleted = await this.prisma.client.update({
@@ -536,49 +548,24 @@ export class ClientsService {
    */
   async getBalance(id: number) {
     await this.findRaw(id);
-
-    // Barcha visitlarning debt_amount yig'indisi
-    const visits = await this.prisma.visit.aggregate({
-      where: { client_id: id, deleted_at: null },
-      _sum: {
-        debt_amount: true,
-        total_amount: true,
-        paid_amount: true,
-      },
-    });
-
-    // Barcha ClientPaid yozuvlarining amount yig'indisi
-    const clientPaid = await this.prisma.clientPaid.aggregate({
-      where: { client_id: id, deleted_at: null },
-      _sum: { amount: true },
-      _count: { id: true },
-    });
-
-    // Barcha Payment (INCOME) yozuvlarining amount yig'indisi
-    const payments = await this.prisma.payment.aggregate({
-      where: { client_id: id, deleted_at: null, payment_type: 'INCOME' },
-      _sum: { amount: true },
-      _count: { id: true },
-    });
-
-    const totalDebt = Number(visits._sum.debt_amount || 0);
-    const totalPrepaid = Number(clientPaid._sum.amount || 0);
-    const totalPaid = Number(payments._sum.amount || 0);
-    const balance = totalPrepaid + totalPaid - totalDebt;
+    const b = await computeClientBalance(this.prisma, id);
 
     return {
       success: true,
-      message: 'Mijoz balance ma\'lumotlari olindi',
+      message: "Mijoz balance ma'lumotlari olindi",
       data: {
         clientId: id,
-        totalPrepaid: Number(totalPrepaid),
-        totalPaid: Number(totalPaid),
-        totalDebt: Number(totalDebt),
-        balance: Number(balance),
-        prepaidCount: clientPaid._count.id,
-        paymentCount: payments._count.id,
-        visitTotalAmount: Number(visits._sum.total_amount || 0),
-        visitPaidAmount: Number(visits._sum.paid_amount || 0),
+        // balance > 0 — avans, balance < 0 — qarz
+        balance: b.balance.toNumber(),
+        totalPrepaid: b.totalPrepaid.toNumber(),
+        totalPaid: b.totalPaid.toNumber(),
+        totalRefund: b.totalRefund.toNumber(),
+        totalCharged: b.totalCharged.toNumber(),
+        totalDebt: b.visitDebtAmount.toNumber(),
+        prepaidCount: b.prepaidCount,
+        paymentCount: b.paymentCount,
+        visitTotalAmount: b.totalCharged.toNumber(),
+        visitPaidAmount: b.visitPaidAmount.toNumber(),
       },
     };
   }

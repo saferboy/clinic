@@ -1,4 +1,4 @@
-import { PartialType } from '@nestjs/swagger';
+import { PartialType, PickType } from '@nestjs/swagger';
 import { CreateVisitDto } from './create-visit.dto';
 import {
   IsEnum,
@@ -11,7 +11,28 @@ import {
 } from 'class-validator';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 
-export class UpdateVisitDto extends PartialType(CreateVisitDto) {}
+/**
+ * Visit tahrirlash — faqat oddiy maydonlar.
+ * Status: PATCH /visits/:id/status, xizmatlar: /visits/:id/services, xonalar: /visits/:id/rooms.
+ * client_id o'zgartirilmaydi (to'lovlar va balans buziladi).
+ */
+export class UpdateVisitDto extends PartialType(
+  PickType(CreateVisitDto, ['doctor_id', 'visit_date', 'description'] as const),
+) {}
+
+export class UpdateVisitServiceDto {
+  @ApiPropertyOptional({ description: 'Miqdor', example: 1 })
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  quantity?: number;
+
+  @ApiPropertyOptional({ description: "Narx (so'm)", example: 100000 })
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  price?: number;
+}
 
 export class UpdateVisitStatusDto {
   @ApiProperty({ 
