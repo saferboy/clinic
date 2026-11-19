@@ -14,6 +14,8 @@ export interface JwtPayload {
   role_id?: number;
   role_name?: string;
   type: 'access' | 'refresh';
+  /** users.token_version — mos kelmasa token bekor qilingan */
+  ver?: number;
   iat: number;
   exp: number;
 }
@@ -54,15 +56,7 @@ export class AuthService {
       });
     }
 
-    // 2. Status tekshirish
-    if (user.status !== 'ACTIVE') {
-      throw new ForbiddenException({
-        code: 'AUTH_002',
-        message: 'Foydalanuvchi bloklangan yoki faol emas',
-      });
-    }
-
-    // 3. Password tekshirish
+    // 2. Password tekshirish (status'dan oldin — bloklangan akkauntni parolsiz aniqlab bo'lmasin)
     const isValid = await bcrypt.compare(loginDto.password, user.password);
     if (!isValid) {
       throw new UnauthorizedException({
@@ -71,8 +65,16 @@ export class AuthService {
       });
     }
 
+    // 3. Status tekshirish
+    if (user.status !== 'ACTIVE') {
+      throw new ForbiddenException({
+        code: 'AUTH_002',
+        message: 'Foydalanuvchi bloklangan yoki faol emas',
+      });
+    }
+
     // 4. JWT Access Token yaratish
-    const accessSecret = this.configService.get<string>('JWT_ACCESS_SECRET') || 'default-access-secret';
+    const accessSecret = this.configService.getOrThrow<string>('JWT_ACCESS_SECRET');
     const accessToken = this.jwtService.sign(
       {
         sub: user.id,
@@ -80,16 +82,18 @@ export class AuthService {
         role_id: user.role_id,
         role_name: user.role?.name,
         type: 'access',
+        ver: user.token_version,
       },
       { secret: accessSecret, expiresIn: this.configService.get('JWT_ACCESS_EXPIRES') || '15m' },
     );
 
     // 5. JWT Refresh Token yaratish
-    const refreshSecret = this.configService.get<string>('JWT_REFRESH_SECRET') || 'default-refresh-secret';
+    const refreshSecret = this.configService.getOrThrow<string>('JWT_REFRESH_SECRET');
     const refreshToken = this.jwtService.sign(
       {
         sub: user.id,
         type: 'refresh',
+        ver: user.token_version,
       },
       { secret: refreshSecret, expiresIn: this.configService.get('JWT_REFRESH_EXPIRES') || '7d' },
     );
@@ -122,7 +126,7 @@ export class AuthService {
    */
   async refreshToken(refreshTokenDto: RefreshTokenDto) {
     // 1. Refresh token validate qilish
-    const refreshSecret = this.configService.get<string>('JWT_REFRESH_SECRET') || 'default-refresh-secret';
+    const refreshSecret = this.configService.getOrThrow<string>('JWT_REFRESH_SECRET');
 
     let payload: JwtPayload;
     try {
@@ -163,8 +167,16 @@ export class AuthService {
       });
     }
 
+    // Logout / parol o'zgarishidan keyin eski refresh token ishlamasin
+    if ((payload.ver ?? 0) !== user.token_version) {
+      throw new UnauthorizedException({
+        code: 'AUTH_009',
+        message: 'Sessiya bekor qilingan. Qaytadan kiring',
+      });
+    }
+
     // 4. Yangi access token yaratish
-    const accessSecret = this.configService.get<string>('JWT_ACCESS_SECRET') || 'default-access-secret';
+    const accessSecret = this.configService.getOrThrow<string>('JWT_ACCESS_SECRET');
     const accessToken = this.jwtService.sign(
       {
         sub: user.id,
@@ -172,6 +184,7 @@ export class AuthService {
         role_id: user.role_id,
         role_name: user.role?.name,
         type: 'access',
+        ver: user.token_version,
       },
       { secret: accessSecret, expiresIn: this.configService.get('JWT_ACCESS_EXPIRES') || '15m' },
     );
@@ -181,6 +194,7 @@ export class AuthService {
       {
         sub: user.id,
         type: 'refresh',
+        ver: user.token_version,
       },
       { secret: refreshSecret, expiresIn: this.configService.get('JWT_REFRESH_EXPIRES') || '7d' },
     );
@@ -199,9 +213,12 @@ export class AuthService {
   /**
    * Logout - Tokenlarni bekor qilish
    */
-  async logout(userId?: number) {
-    // Hozircha oddiy logout - kelajakda Redis blacklist qo'shiladi
-    // userId kelsa, kelajakda shu user uchun tokenlarni blacklist ga qo'shamiz
+  async logout(userId: number) {
+    // token_version ni oshirish — foydalanuvchining barcha access/refresh tokenlari bekor bo'ladi
+    await this.prisma.user.update({
+      where: { id: userId },
+      data: { token_version: { increment: 1 } },
+    });
     return {
       success: true,
       message: 'Muvaffaqiyatli chiqish',
@@ -246,17 +263,44 @@ export class AuthService {
     // 4. Yangi password hash va saqlash
     const hashedPassword = await bcrypt.hash(changePasswordDto.new_password, 10);
 
-    await this.prisma.user.update({
+    // token_version oshiriladi — boshqa qurilmalardagi sessiyalar bekor bo'ladi
+    const updated = await this.prisma.user.update({
       where: { id: userId },
       data: {
         password: hashedPassword,
+        token_version: { increment: 1 },
         updated_at: new Date(),
       },
+      include: { role: true },
     });
+
+    // Joriy sessiya davom etishi uchun yangi tokenlar
+    const accessToken = this.jwtService.sign(
+      {
+        sub: updated.id,
+        login: updated.login,
+        role_id: updated.role_id,
+        role_name: updated.role?.name,
+        type: 'access',
+        ver: updated.token_version,
+      },
+      {
+        secret: this.configService.getOrThrow<string>('JWT_ACCESS_SECRET'),
+        expiresIn: this.configService.get('JWT_ACCESS_EXPIRES') || '15m',
+      },
+    );
+    const refreshToken = this.jwtService.sign(
+      { sub: updated.id, type: 'refresh', ver: updated.token_version },
+      {
+        secret: this.configService.getOrThrow<string>('JWT_REFRESH_SECRET'),
+        expiresIn: this.configService.get('JWT_REFRESH_EXPIRES') || '7d',
+      },
+    );
 
     return {
       success: true,
       message: 'Parol muvaffaqiyatli o\'zgartirildi',
+      data: { accessToken, refreshToken },
     };
   }
 
@@ -353,8 +397,11 @@ export class AuthService {
   private validatePasswordStrength(password: string): { valid: boolean; errors: string[] } {
     const errors: string[] = [];
 
-    if (password.length <= 3) {
-      errors.push('Parol kamida 3 belgidan ko\'p bo\'lishi kerak');
+    if (password.length < 8) {
+      errors.push("Parol kamida 8 belgi bo'lishi kerak");
+    }
+    if (!/[A-Za-z]/.test(password) || !/[0-9]/.test(password)) {
+      errors.push("Parolda kamida bitta harf va bitta raqam bo'lishi kerak");
     }
 
     return {
@@ -376,6 +423,13 @@ export class AuthService {
       throw new ForbiddenException({
         code: 'AUTH_002',
         message: 'Foydalanuvchi bloklangan yoki faol emas',
+      });
+    }
+
+    if ((payload.ver ?? 0) !== user.token_version) {
+      throw new UnauthorizedException({
+        code: 'AUTH_009',
+        message: 'Sessiya bekor qilingan. Qaytadan kiring',
       });
     }
 

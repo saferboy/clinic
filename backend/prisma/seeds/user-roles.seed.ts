@@ -18,6 +18,8 @@ export const PERMISSION_RESOURCES = [
   { key: 'role',         label: 'Rollar' },
   { key: 'source',       label: 'Manbalar' },
   { key: 'referral',     label: 'Tavsiyalar' },
+  { key: 'settings',     label: 'Klinika sozlamalari' },
+  { key: 'location',     label: 'Hududlar (viloyat/tuman)' },
 ] as const;
 
 export const PERMISSION_ACTIONS = ['create', 'read', 'update', 'delete'] as const;
@@ -74,7 +76,11 @@ const roles = [
     id: 2,
     name: 'Admin',
     description: "Tizim administratori - to'liq huquq",
-    permissions: perms(full, full, full, full, full, full, full, full, full, full, full, full),
+    permissions: {
+      ...perms(full, full, full, full, full, full, full, full, full, full, full, full),
+      settings: full,
+      location: full,
+    },
   },
   {
     id: 3,

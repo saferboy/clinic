@@ -16,12 +16,12 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     super({
       jwtFromRequest: ExtractJwt.fromAuthHeaderAsBearerToken(),
       ignoreExpiration: false,
-      secretOrKey: configService.get<string>('JWT_ACCESS_SECRET') || 'default-secret',
+      secretOrKey: configService.getOrThrow<string>('JWT_ACCESS_SECRET'),
     });
   }
 
   async validate(payload: JwtPayload) {
-    this.logger.log(`Validating token for user: ${payload.sub}, type: ${payload.type}`);
+    this.logger.debug(`Validating token for user: ${payload.sub}, type: ${payload.type}`);
 
     // Token type tekshirish
     if (payload.type !== 'access') {
@@ -37,12 +37,14 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
       throw new UnauthorizedException('User topilmadi');
     }
 
-    this.logger.log(`User validated: ${user.id}, role: ${user.role?.name}`);
+    this.logger.debug(`User validated: ${user.id}, role: ${user.role?.name}`);
 
     return {
       id: user.id,
       login: user.login,
       role_id: user.role_id,
+      role_name: user.role?.name,
+      role_permissions: user.role?.permissions,
       role: user.role,
     };
   }

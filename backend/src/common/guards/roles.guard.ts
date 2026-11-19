@@ -1,85 +1,66 @@
 import { Injectable, CanActivate, ExecutionContext, ForbiddenException } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
-import { PrismaService } from '../../prisma/prisma.service';
 import { ROLES_KEY } from '../decorators/roles.decorator';
+import { PERMISSIONS_KEY } from '../decorators/permissions.decorator';
+import { IS_PUBLIC_KEY, AUTHENTICATED_ONLY_KEY } from '../decorators/public.decorator';
 
 /**
- * Roles Guard - Faqat ma'lum rolli foydalanuvchilar kirishini ta'minlaydi
- * JwtAuthGuard dan keyin ishlatiladi, shuning uchun request.user allaqachon mavjud
+ * Global RBAC guard (APP_GUARD, JwtAuthGuard dan keyin ishlaydi).
+ *
+ * Fail-closed: endpointda `@Public()`, `@AuthenticatedOnly()`, `@Permissions()` yoki `@Roles()`
+ * bo'lmasa — 403. Shu tariqa yangi endpoint ruxsatsiz ochiq qolib ketmaydi.
+ *
+ * request.user JwtStrategy tomonidan har so'rovda DB dan yuklanadi (role bilan).
  */
 @Injectable()
 export class RolesGuard implements CanActivate {
-  constructor(
-    private readonly reflector: Reflector,
-    private readonly prisma: PrismaService,
-  ) {}
+  constructor(private readonly reflector: Reflector) {}
 
-  async canActivate(context: ExecutionContext): Promise<boolean> {
-    const request = context.switchToHttp().getRequest();
-    const user = request.user;
+  canActivate(context: ExecutionContext): boolean {
+    const targets = [context.getHandler(), context.getClass()];
 
-    // Agar JwtAuthGuard user ma'lumotlarini set qilmagan bo'lsa
+    if (this.reflector.getAllAndOverride<boolean>(IS_PUBLIC_KEY, targets)) {
+      return true;
+    }
+
+    const user = context.switchToHttp().getRequest().user;
     if (!user) {
       throw new ForbiddenException('Token talab qilinadi');
     }
 
-    // 1. Permission-based tekshirish (SuperAdmin uchun - "all" permission)
-    const requiredPermissions = this.reflector.get<string[]>('permissions', context.getHandler());
+    const role = user.role;
+    if (!role || role.deleted_at || role.status !== 'ACTIVE') {
+      throw new ForbiddenException('Foydalanuvchi roli faol emas');
+    }
 
-    if (requiredPermissions && requiredPermissions.length > 0) {
-      // User ma'lumotlarini to'liq olish (role permissions bilan)
-      const dbUser = await this.prisma.user.findUnique({
-        where: { id: user.id },
-        include: { role: true },
-      });
+    const requiredPermissions = this.reflector.getAllAndOverride<string[]>(PERMISSIONS_KEY, targets);
+    const requiredRoles = this.reflector.getAllAndOverride<string[]>(ROLES_KEY, targets);
+    const authenticatedOnly = this.reflector.getAllAndOverride<boolean>(AUTHENTICATED_ONLY_KEY, targets);
 
-      if (!dbUser || dbUser.deleted_at || dbUser.status !== 'ACTIVE') {
-        throw new ForbiddenException('Foydalanuvchi topilmadi yoki faol emas');
-      }
+    const hasPermissionRule = !!requiredPermissions?.length;
+    const hasRoleRule = !!requiredRoles?.length;
 
-      if (!dbUser.role) {
-        throw new ForbiddenException('Foydalanuvchining roli yo\'q');
-      }
+    if (!hasPermissionRule && !hasRoleRule) {
+      if (authenticatedOnly) return true;
+      throw new ForbiddenException('Bu endpoint uchun ruxsat belgilanmagan');
+    }
 
-      const rolePermissions = dbUser.role.permissions as any;
+    const rolePermissions = (role.permissions ?? {}) as Record<string, any>;
 
-      // "all" permission tekshirish (SuperAdmin uchun)
-      if (rolePermissions?.all === true) {
-        return true;
-      }
+    // SuperAdmin
+    if (rolePermissions.all === true) return true;
 
-      // OR logikasi: Kamida bitta permission kifoya
-      for (const permission of requiredPermissions) {
+    if (hasRoleRule && requiredRoles.includes(role.name)) return true;
+
+    if (hasPermissionRule) {
+      const ok = requiredPermissions.some((permission) => {
         const [resource, action] = permission.split(':');
-
-        if (rolePermissions?.[resource]?.[action]) {
-          return true; // Kamida bitta permission topildi - ruxsat berish
-        }
-      }
-
-      // Hech bir permission topilmadi
-      throw new ForbiddenException(`Ruxsat yo'q: ${requiredPermissions.join(' yoki ')}`);
+        return rolePermissions?.[resource]?.[action] === true;
+      });
+      if (ok) return true;
     }
 
-    // 2. Role-based tekshirish (@Roles decorator)
-    const requiredRoles = this.reflector.getAllAndOverride<string[]>(ROLES_KEY, [
-      context.getHandler(),
-      context.getClass(),
-    ]);
-
-    if (requiredRoles && requiredRoles.length > 0) {
-      // Role nomi bilan tekshirish (user.role - bu obyekt)
-      const userRoleName = typeof user.role === 'string' ? user.role : user.role?.name;
-      
-      if (!requiredRoles.includes(userRoleName)) {
-        throw new ForbiddenException(
-          `Ruxsat yo'q. Talab qilinadigan rollar: ${requiredRoles.join(', ')}`,
-        );
-      }
-      return true;
-    }
-
-    // Agar na roles na permissions talab qilinmasa, ruxsat berish
-    return true;
+    const needed = [...(requiredPermissions ?? []), ...(requiredRoles ?? [])];
+    throw new ForbiddenException(`Ruxsat yo'q: ${needed.join(' yoki ')}`);
   }
 }

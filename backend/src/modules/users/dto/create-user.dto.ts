@@ -1,7 +1,7 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { RecordStatus } from '@prisma/client';
 import { Transform } from 'class-transformer';
-import { IsEmail, IsEnum, IsInt, IsOptional, IsString, MaxLength, MinLength } from 'class-validator';
+import { IsEmail, IsEnum, IsInt, IsOptional, IsString, Matches, MaxLength, MinLength } from 'class-validator';
 import { IsPhoneUz } from '../../../common/decorators/is-phone-uz.decorator';
 import { IsUnique } from '../../../common/decorators/is-unique.decorator';
 
@@ -22,9 +22,10 @@ export class CreateUserDto {
   @IsUnique('users', 'login', { message: 'Login already exists' })
   login!: string;
 
-  @ApiProperty({ minLength: 4, example: '1234' })
+  @ApiProperty({ minLength: 8, example: 'Parol123' })
   @IsString()
-  @MinLength(4)
+  @MinLength(8, { message: "Parol kamida 8 belgi bo'lishi kerak" })
+  @Matches(/^(?=.*[A-Za-z])(?=.*[0-9]).+$/, { message: "Parolda kamida bitta harf va bitta raqam bo'lishi kerak" })
   @MaxLength(255)
   password!: string;
 
@@ -55,5 +56,4 @@ export class CreateUserDto {
 }
 
 // Debug: log decorators
-console.log('CreateUserDto loaded - password MinLength: 4');
 

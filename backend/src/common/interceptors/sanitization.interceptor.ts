@@ -48,7 +48,8 @@ export class SanitizationInterceptor implements NestInterceptor {
       const sanitized: any = {};
       for (const key in obj) {
         if (Object.prototype.hasOwnProperty.call(obj, key)) {
-          sanitized[key] = this.sanitizeValue(obj[key]);
+          // Parollar o'zgartirilmaydi (trim/tag olib tashlash parolni buzadi)
+          sanitized[key] = /password/i.test(key) ? obj[key] : this.sanitizeValue(obj[key]);
         }
       }
       return sanitized;

@@ -1,23 +1,29 @@
-import { Body, Controller, Delete, Get, Param, ParseIntPipe, Patch, Post, Query, UseGuards } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, ParseIntPipe, Patch, Post, Query, Request, Res } from '@nestjs/common';
 import { ApiTags, ApiBearerAuth, ApiQuery, ApiOperation, ApiResponse } from '@nestjs/swagger';
-import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { CreateUserDto } from './dto/create-user.dto';
 import { UpdateUserDto } from './dto/update-user.dto';
+import { ResetPasswordDto } from './dto/reset-password.dto';
+import { ICurrentUser } from '../../common/interfaces/current-user.interface';
 import { UsersService } from './users.service';
+import { sendXlsx } from '../../common/utils/excel.util';
+import { Permissions } from '../../common/decorators';
 
+import { Audit } from '../audit/audit.interceptor';
 @ApiTags('users')
 @ApiBearerAuth('bearer')
-@UseGuards(JwtAuthGuard)
 @Controller('users')
 export class UsersController {
   constructor(private readonly usersService: UsersService) {}
 
   @Post()
-  create(@Body() dto: CreateUserDto) {
-    return this.usersService.create(dto);
+  @Permissions('user:create')
+  @Audit('USER_CREATED', { entity: 'user' })
+  create(@Request() req: { user: ICurrentUser }, @Body() dto: CreateUserDto) {
+    return this.usersService.create(dto, req.user);
   }
 
   @Get()
+  @Permissions('user:read')
   @ApiQuery({ name: 'page', required: false, type: Number })
   @ApiQuery({ name: 'limit', required: false, type: Number })
   @ApiQuery({ name: 'search', required: false, type: String })
@@ -45,33 +51,61 @@ export class UsersController {
     });
   }
 
+  @Get('export')
+  @Permissions('user:read')
+  async export(
+    @Res() res: any,
+    @Query('search') search?: string,
+    @Query('role_id') role_id?: string,
+    @Query('status') status?: string,
+  ) {
+    const buffer = await this.usersService.exportAll({
+      search: search || undefined,
+      role_id: role_id ? parseInt(role_id, 10) : undefined,
+      status: status || undefined,
+    });
+    sendXlsx(res, buffer, 'foydalanuvchilar.xlsx');
+  }
+
   @Get('stats')
+  @Permissions('user:read')
   @ApiOperation({ summary: 'Foydalanuvchilar statistikasi (rollar bo\'yicha jami sonlar)' })
   getStats() {
     return this.usersService.getStats();
   }
 
   @Get(':id')
+  @Permissions('user:read')
   findOne(@Param('id', ParseIntPipe) id: number) {
     return this.usersService.findOne(id);
   }
 
   @Patch(':id')
-  update(@Param('id', ParseIntPipe) id: number, @Body() dto: UpdateUserDto) {
-    return this.usersService.update(id, dto);
+  @Permissions('user:update')
+  @Audit('USER_UPDATED', { entity: 'user', failureAction: 'USER_UPDATED' })
+  update(@Request() req: { user: ICurrentUser }, @Param('id', ParseIntPipe) id: number, @Body() dto: UpdateUserDto) {
+    return this.usersService.update(id, dto, req.user);
   }
 
   @Delete(':id')
-  remove(@Param('id', ParseIntPipe) id: number) {
-    return this.usersService.remove(id);
+  @Permissions('user:delete')
+  @Audit('USER_DELETED', { entity: 'user', failureAction: 'USER_DELETED' })
+  remove(@Request() req: { user: ICurrentUser }, @Param('id', ParseIntPipe) id: number) {
+    return this.usersService.remove(id, req.user);
   }
 
   @Post(':id/reset-password')
+  @Permissions('user:update')
+  @Audit('PASSWORD_RESET', { entity: 'user', failureAction: 'PASSWORD_RESET' })
   @ApiOperation({ summary: 'Reset Password - Foydalanuvchi parolini tiklash (admin)' })
   @ApiResponse({ status: 200, description: 'Parol tiklandi' })
   @ApiResponse({ status: 404, description: 'Foydalanuvchi topilmadi' })
-  async resetPassword(@Param('id', ParseIntPipe) id: number, @Body() body?: { newPassword?: string }) {
-    return this.usersService.resetPassword(id, body?.newPassword);
+  async resetPassword(
+    @Request() req: { user: ICurrentUser },
+    @Param('id', ParseIntPipe) id: number,
+    @Body() body: ResetPasswordDto,
+  ) {
+    return this.usersService.resetPassword(id, req.user, body?.newPassword);
   }
 }
 

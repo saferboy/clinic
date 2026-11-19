@@ -9,6 +9,10 @@ import { seedClientGroups } from './seeds/client-groups.seed';
 import { seedClients } from './seeds/clients.seed';
 
 async function main() {
+  if (process.env.NODE_ENV === 'production' && process.env.ALLOW_SEED !== 'true') {
+    throw new Error('Seed production muhitida bloklangan (ALLOW_SEED=true bilan majburlash mumkin)');
+  }
+
   console.log('\n🌱 ========================================');
   console.log('🌱  SEED JARAYONI BOSHLANDI');
   console.log('🌱 ========================================\n');

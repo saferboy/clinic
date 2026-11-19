@@ -1,14 +1,15 @@
 import { ApiPropertyOptional, PartialType } from '@nestjs/swagger';
-import { IsEmail, IsOptional, IsString, MaxLength, MinLength } from 'class-validator';
+import { IsEmail, IsOptional, IsString, Matches, MaxLength, MinLength } from 'class-validator';
 import { CreateUserDto } from './create-user.dto';
 import { IsPhoneUz } from '../../../common/decorators/is-phone-uz.decorator';
 import { IsUnique } from '../../../common/decorators/is-unique.decorator';
 
 export class UpdateUserDto extends PartialType(CreateUserDto) {
-  @ApiPropertyOptional({ description: 'Set a new password (plain text)', example: '1234' })
+  @ApiPropertyOptional({ description: 'Set a new password (plain text)', example: 'Parol123' })
   @IsOptional()
   @IsString()
-  @MinLength(4)
+  @MinLength(8, { message: "Parol kamida 8 belgi bo'lishi kerak" })
+  @Matches(/^(?=.*[A-Za-z])(?=.*[0-9]).+$/, { message: "Parolda kamida bitta harf va bitta raqam bo'lishi kerak" })
   @MaxLength(255)
   password?: string;
 

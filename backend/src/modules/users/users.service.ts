@@ -1,9 +1,20 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { randomBytes } from 'crypto';
 import * as bcrypt from 'bcrypt';
-import { Prisma, User } from '@prisma/client';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
+import { buildXlsx } from '../../common/utils/excel.util';
 import { CreateUserDto } from './dto/create-user.dto';
 import { UpdateUserDto } from './dto/update-user.dto';
+import { ICurrentUser } from '../../common/interfaces/current-user.interface';
+
+import { freeUniqueValue } from '../../common/utils/soft-delete.util';
+const isSuperRole = (role?: { permissions?: unknown } | null) =>
+  (role?.permissions as Record<string, unknown> | null | undefined)?.all === true;
+
+const isSuperActor = (actor: ICurrentUser) => isSuperRole(actor.role ?? { permissions: actor.role_permissions });
+
+const USER_SORT_FIELDS = ['id', 'full_name', 'login', 'status', 'created_at', 'updated_at'] as const;
 
 interface FindManyParams {
   page?: number;
@@ -40,19 +51,39 @@ const userSelect = {
 export class UsersService {
   constructor(private readonly prisma: PrismaService) {}
 
-  async create(dto: CreateUserDto) {
-    // Agar role_id berilgan bo'lsa, uning mavjudligini tekshirish
-    if (dto.role_id) {
-      const role = await this.prisma.userRole.findFirst({
-        where: {
-          id: dto.role_id,
-          deleted_at: null,
-        },
-      });
+  /**
+   * Rol mavjud bo'lishi va SuperAdmin rolini faqat SuperAdmin bera olishi kerak
+   */
+  private async assertAssignableRole(roleId: number, actor: ICurrentUser) {
+    const role = await this.prisma.userRole.findFirst({
+      where: { id: roleId, deleted_at: null },
+    });
+    if (!role) {
+      throw new NotFoundException('Role topilmadi');
+    }
+    if (isSuperRole(role) && !isSuperActor(actor)) {
+      throw new ForbiddenException('SuperAdmin rolini faqat SuperAdmin bera oladi');
+    }
+  }
 
-      if (!role) {
-        throw new NotFoundException('Role topilmadi');
-      }
+  /**
+   * SuperAdmin foydalanuvchini faqat SuperAdmin boshqara oladi
+   */
+  private async assertCanManage(targetId: number, actor: ICurrentUser) {
+    const target = await this.prisma.user.findFirst({
+      where: { id: targetId, deleted_at: null },
+      include: { role: true },
+    });
+    if (!target) throw new NotFoundException('User not found');
+    if (isSuperRole(target.role) && !isSuperActor(actor)) {
+      throw new ForbiddenException('SuperAdmin foydalanuvchini faqat SuperAdmin boshqara oladi');
+    }
+    return target;
+  }
+
+  async create(dto: CreateUserDto, actor: ICurrentUser) {
+    if (dto.role_id) {
+      await this.assertAssignableRole(dto.role_id, actor);
     }
 
     const password = await bcrypt.hash(dto.password, 10);
@@ -73,7 +104,9 @@ export class UsersService {
       sortOrder = 'desc',
     } = params;
 
-    const skip = (page - 1) * limit;
+    const safePage = Math.max(1, page || 1);
+    const safeLimit = Math.min(Math.max(1, limit || 10), 100);
+    const skip = (safePage - 1) * safeLimit;
 
     // Where shartlari
     const where: Prisma.UserWhereInput = { deleted_at: null };
@@ -96,8 +129,9 @@ export class UsersService {
     }
 
     // Order by
+    const sortField = (USER_SORT_FIELDS as readonly string[]).includes(sortBy) ? sortBy : 'created_at';
     const orderBy: Prisma.UserOrderByWithRelationInput = {
-      [sortBy]: sortOrder,
+      [sortField]: sortOrder === 'asc' ? 'asc' : 'desc',
     };
 
     // Parallel: data va total count
@@ -106,7 +140,7 @@ export class UsersService {
         where,
         orderBy,
         skip,
-        take: limit,
+        take: safeLimit,
         select: userSelect,
       }),
       this.prisma.user.count({ where }),
@@ -116,11 +150,47 @@ export class UsersService {
       data,
       meta: {
         total,
-        page,
-        limit,
-        totalPages: Math.ceil(total / limit),
+        page: safePage,
+        limit: safeLimit,
+        totalPages: Math.ceil(total / safeLimit),
       },
     };
+  }
+
+  /** Foydalanuvchilarni Excel ga eksport */
+  async exportAll(params: { search?: string; role_id?: number; status?: string } = {}): Promise<Buffer> {
+    const where: Prisma.UserWhereInput = { deleted_at: null };
+    if (params.search) {
+      where.OR = [
+        { full_name: { contains: params.search, mode: 'insensitive' } },
+        { login: { contains: params.search, mode: 'insensitive' } },
+        { phone: { contains: params.search } },
+      ];
+    }
+    if (params.role_id) where.role_id = params.role_id;
+    if (params.status) where.status = params.status as any;
+    const users = await this.prisma.user.findMany({ where, select: userSelect, orderBy: { full_name: 'asc' } });
+    return buildXlsx(
+      'Foydalanuvchilar',
+      [
+        { header: 'ID', key: 'id', width: 8 },
+        { header: 'F.I.Sh', key: 'full_name', width: 28 },
+        { header: 'Login', key: 'login', width: 18 },
+        { header: 'Telefon', key: 'phone', width: 16 },
+        { header: 'Email', key: 'email', width: 24 },
+        { header: 'Rol', key: 'role', width: 16 },
+        { header: 'Status', key: 'status', width: 12 },
+      ],
+      users.map((u) => ({
+        id: u.id,
+        full_name: u.full_name,
+        login: u.login,
+        phone: u.phone ?? '',
+        email: u.email ?? '',
+        role: u.role?.name ?? '',
+        status: u.status,
+      })),
+    );
   }
 
   async getStats() {
@@ -157,29 +227,21 @@ export class UsersService {
     return row;
   }
 
-  private async findRaw(id: number): Promise<User> {
-    const row = await this.prisma.user.findFirst({
-      where: { id, deleted_at: null },
-    });
-    if (!row) throw new NotFoundException('User not found');
-    return row;
-  }
 
-  async update(id: number, dto: UpdateUserDto) {
-    await this.findRaw(id);
+  async update(id: number, dto: UpdateUserDto, actor: ICurrentUser) {
+    const target = await this.assertCanManage(id, actor);
 
-    // Agar role_id o'zgartirilayotgan bo'lsa, uning mavjudligini tekshirish
-    if (dto.role_id) {
-      const role = await this.prisma.userRole.findFirst({
-        where: {
-          id: dto.role_id,
-          deleted_at: null,
-        },
-      });
-
-      if (!role) {
-        throw new NotFoundException('Role topilmadi');
+    if (id === actor.id) {
+      if (dto.role_id !== undefined && dto.role_id !== target.role_id) {
+        throw new ForbiddenException("O'z rolingizni o'zgartira olmaysiz");
       }
+      if (dto.status !== undefined && dto.status !== target.status) {
+        throw new ForbiddenException("O'z statusingizni o'zgartira olmaysiz");
+      }
+    }
+
+    if (dto.role_id && dto.role_id !== target.role_id) {
+      await this.assertAssignableRole(dto.role_id, actor);
     }
 
     const data: Prisma.UserUpdateInput = { ...dto } as Prisma.UserUpdateInput;
@@ -194,11 +256,20 @@ export class UsersService {
     });
   }
 
-  async remove(id: number) {
-    await this.findRaw(id);
+  async remove(id: number, actor: ICurrentUser) {
+    if (id === actor.id) {
+      throw new BadRequestException("O'zingizni o'chira olmaysiz");
+    }
+    const target = await this.assertCanManage(id, actor);
     return this.prisma.user.update({
       where: { id },
-      data: { deleted_at: new Date() },
+      data: {
+        deleted_at: new Date(),
+        // login/email bo'shatiladi — shu login bilan yangi foydalanuvchi yaratish mumkin bo'lsin
+        login: freeUniqueValue(target.login, id, 50),
+        email: target.email ? freeUniqueValue(target.email, id, 100) : null,
+        token_version: { increment: 1 },
+      },
       select: userSelect,
     });
   }
@@ -206,16 +277,17 @@ export class UsersService {
   /**
    * Admin tomonidan foydalanuvchi parolini tiklash
    */
-  async resetPassword(id: number, customPassword?: string) {
-    await this.findRaw(id);
+  async resetPassword(id: number, actor: ICurrentUser, customPassword?: string) {
+    await this.assertCanManage(id, actor);
 
-    // Agar parol berilmagan bo'lsa, default parol
-    const password = customPassword || '1234';
+    // Parol berilmagan bo'lsa — tasodifiy vaqtinchalik parol (faqat shu javobda qaytariladi)
+    const password = customPassword || randomBytes(6).toString('base64url');
     const hashedPassword = await bcrypt.hash(password, 10);
 
     const updatedUser = await this.prisma.user.update({
       where: { id },
-      data: { password: hashedPassword },
+      // token_version oshiriladi — foydalanuvchining eski sessiyalari bekor bo'ladi
+      data: { password: hashedPassword, token_version: { increment: 1 } },
       select: userSelect,
     });
 

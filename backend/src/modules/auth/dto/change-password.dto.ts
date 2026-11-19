@@ -1,4 +1,4 @@
-import { IsString, IsNotEmpty, MaxLength, MinLength } from 'class-validator';
+import { IsString, IsNotEmpty, Matches, MaxLength, MinLength } from 'class-validator';
 import { ApiProperty } from '@nestjs/swagger';
 
 export class ChangePasswordDto {
@@ -12,13 +12,14 @@ export class ChangePasswordDto {
 
   @ApiProperty({
     description: 'Yangi parol',
-    example: 'newpass',
-    minLength: 4,
+    example: 'Parol123',
+    minLength: 8,
     maxLength: 255,
   })
   @IsString()
   @IsNotEmpty()
-  @MinLength(4, { message: 'Parol kamida 4 belgi bo\'lishi kerak' })
+  @MinLength(8, { message: "Parol kamida 8 belgi bo'lishi kerak" })
+  @Matches(/^(?=.*[A-Za-z])(?=.*[0-9]).+$/, { message: "Parolda kamida bitta harf va bitta raqam bo'lishi kerak" })
   @MaxLength(255)
   new_password: string;
 }

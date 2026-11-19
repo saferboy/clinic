@@ -1,4 +1,6 @@
 import {
+  BadRequestException,
+  ForbiddenException,
   Injectable,
   NotFoundException,
   Logger,
@@ -8,6 +10,11 @@ import { CreateUserRoleDto } from './dto/create-user-role.dto';
 import { UpdateUserRoleDto } from './dto/update-user-role.dto';
 import { GetUserRolesQueryDto } from './dto/get-user-roles-query.dto';
 import { ICurrentUser } from '../../common/interfaces/current-user.interface';
+import { isSuperPermissions, normalizePermissions } from '../../common/utils/permissions.util';
+
+import { freeUniqueValue } from '../../common/utils/soft-delete.util';
+const actorIsSuper = (user: ICurrentUser) =>
+  isSuperPermissions(user.role?.permissions ?? user.role_permissions);
 
 const select = {
   id: true,
@@ -36,7 +43,7 @@ export class UserRolesService {
       data: {
         name: dto.name,
         description: dto.description,
-        permissions: dto.permissions as any,
+        permissions: normalizePermissions(dto.permissions ?? {}, actorIsSuper(user)) as any,
         status: dto.status || 'ACTIVE',
         registered_by: user.id,
         modified_by: user.id,
@@ -107,8 +114,28 @@ export class UserRolesService {
   }
 
   async update(id: number, dto: UpdateUserRoleDto, user: ICurrentUser) {
-    // Rol mavjudligini tekshirish
-    await this.findRaw(id);
+    const role = await this.findRaw(id);
+
+    // SuperAdmin roli (all) ni faqat SuperAdmin o'zgartira oladi, uni ham nofaol qilib bo'lmaydi
+    if (isSuperPermissions(role.permissions)) {
+      if (!actorIsSuper(user)) {
+        throw new ForbiddenException("SuperAdmin rolini o'zgartirib bo'lmaydi");
+      }
+      if (dto.permissions !== undefined && !isSuperPermissions(dto.permissions)) {
+        throw new BadRequestException("SuperAdmin rolining ruxsatlarini kamaytirib bo'lmaydi");
+      }
+      if (dto.status !== undefined && dto.status !== 'ACTIVE') {
+        throw new BadRequestException("SuperAdmin rolini nofaol qilib bo'lmaydi");
+      }
+    }
+
+    // O'z rolini o'zgartirish orqali huquqni oshirishni oldini olish
+    if (user.role_id === id && !actorIsSuper(user) && dto.permissions !== undefined) {
+      throw new ForbiddenException("O'z rolingiz ruxsatlarini o'zgartira olmaysiz");
+    }
+
+    const permissions =
+      dto.permissions !== undefined ? normalizePermissions(dto.permissions, actorIsSuper(user)) : undefined;
 
 
     return this.prisma.userRole.update({
@@ -116,7 +143,7 @@ export class UserRolesService {
       data: {
         name: dto.name,
         description: dto.description,
-        permissions: dto.permissions,
+        permissions: permissions as any,
         status: dto.status,
         modified_by: user.id,
       },
@@ -124,11 +151,22 @@ export class UserRolesService {
     });
   }
 
-  async remove(id: number) {
-    await this.findRaw(id);
+  async remove(id: number, user?: ICurrentUser) {
+    const role = await this.findRaw(id);
+
+    if (isSuperPermissions(role.permissions)) {
+      throw new BadRequestException("SuperAdmin rolini o'chirib bo'lmaydi");
+    }
+    if (user && user.role_id === id) {
+      throw new BadRequestException("O'z rolingizni o'chira olmaysiz");
+    }
+    const usersCount = await this.prisma.user.count({ where: { role_id: id, deleted_at: null } });
+    if (usersCount > 0) {
+      throw new BadRequestException(`Bu rolda ${usersCount} ta foydalanuvchi bor. Avval ularni boshqa rolga o'tkazing`);
+    }
     return this.prisma.userRole.update({
       where: { id },
-      data: { deleted_at: new Date() },
+      data: { deleted_at: new Date(), name: freeUniqueValue(role.name, id, 50) },
       select,
     });
   }

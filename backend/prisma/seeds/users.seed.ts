@@ -79,19 +79,8 @@ export async function seedUsers() {
     });
 
     if (existing) {
-      // Mavjud - parolni yangilash
-      await prisma.user.update({
-        where: { login: user.login },
-        data: {
-          role_id: user.role_id,
-          full_name: user.full_name,
-          email: user.email,
-          phone: user.phone,
-          password: passwordHash, // Parolni yangilash!
-          status: RecordStatus.ACTIVE,
-        },
-      });
-      console.log(`  ✅ User yangilandi: ${user.login} (rol: ${roleName})`);
+      // Mavjud foydalanuvchiga tegilmaydi (parol, rol, status — foydalanuvchi o'zgartirgan bo'lishi mumkin)
+      console.log(`  ⏭️  User mavjud, o'tkazib yuborildi: ${user.login} (rol: ${roleName})`);
     } else {
       // Yangi yaratish
       await prisma.user.create({

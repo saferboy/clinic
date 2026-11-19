@@ -1,26 +1,11 @@
-import {
-  ExceptionFilter,
-  Catch,
-  ArgumentsHost,
-  NotFoundException,
-  ConflictException,
-  BadRequestException,
-  UnauthorizedException,
-  ForbiddenException,
-} from '@nestjs/common';
+import { ExceptionFilter, Catch, ArgumentsHost, HttpException } from '@nestjs/common';
 import { Response } from 'express';
 
 /**
  * HTTP xatolarini handle qiluvchi global filter
  * NestJS exceptionlarini proper formatda qaytaradi
  */
-@Catch(
-  NotFoundException,
-  ConflictException,
-  BadRequestException,
-  UnauthorizedException,
-  ForbiddenException,
-)
+@Catch(HttpException)
 export class HttpExceptionFilter implements ExceptionFilter {
   catch(exception: any, host: ArgumentsHost) {
     const ctx = host.switchToHttp();
@@ -43,6 +28,7 @@ export class HttpExceptionFilter implements ExceptionFilter {
     const responseBody: any = {
       message: message,
       error: exception.name.replace('Exception', ''),
+      ...(typeof exceptionResponse === 'object' && exceptionResponse.code ? { code: exceptionResponse.code } : {}),
       statusCode: status,
     };
 
