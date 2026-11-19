@@ -5,6 +5,8 @@ import { BaseModal } from '../components/ui/BaseModal';
 import { PaginationBar } from '../components/ui/PaginationBar';
 import { clientGroupsApi, ClientGroup } from '../api/client-groups.service';
 import { toast } from 'sonner';
+import { getErrorMessage } from '../utils/errors';
+import { usePermissions } from '../contexts/AuthContext';
 import {
   AlertDialog,
   AlertDialogAction,
@@ -16,9 +18,10 @@ import {
   AlertDialogTitle,
 } from '../components/ui/alert-dialog';
 
-function ClientGroupModal({ clientGroup, onClose, onSave }: {
+function ClientGroupModal({ clientGroup, onClose, onSave, saving }: {
   clientGroup: Partial<ClientGroup> | null;
   onClose: () => void;
+  saving: boolean;
   onSave: (dto: { name: string; description?: string; status?: 'ACTIVE' | 'INACTIVE' }) => void;
 }) {
   const [form, setForm] = useState({
@@ -32,7 +35,8 @@ function ClientGroupModal({ clientGroup, onClose, onSave }: {
       title={clientGroup?.id ? 'Guruhni tahrirlash' : 'Yangi mijoz guruhi'}
       onClose={onClose}
       size="md"
-      onSave={() => onSave(form)}
+      saveLoading={saving}
+      onSave={() => { if (!saving) onSave(form); }}
     >
       <div>
         <label htmlFor="group-name" className="text-sm font-medium mb-1 block">Guruh nomi *</label>
@@ -67,6 +71,8 @@ export function ClientGroupsPage() {
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'ACTIVE' | 'INACTIVE'>('ALL');
   const [pagination, setPagination] = useState({ page: 1, limit: 8, total: 0, totalPages: 0 });
   const fetchAbortRef = useRef<AbortController | null>(null);
+  const [saving, setSaving] = useState(false);
+  const { canCreate, canUpdate, canDelete } = usePermissions('client-group');
 
   const fetchClientGroups = async () => {
     if (fetchAbortRef.current) fetchAbortRef.current.abort();
@@ -94,7 +100,7 @@ export function ClientGroupsPage() {
     } catch (error) {
       if (signal.aborted) return;
       console.error("Mijoz guruhlarini yuklashda xatolik:", error);
-      toast.error("Mijoz guruhlarini yuklashda xatolik yuz berdi");
+      toast.error(getErrorMessage(error, "Mijoz guruhlarini yuklashda xatolik yuz berdi"));
     } finally {
       if (!signal.aborted) setLoading(false);
     }
@@ -110,7 +116,9 @@ export function ClientGroupsPage() {
   }, [pagination.page, search, statusFilter]);
 
   const handleSave = async (form: { name: string; description?: string; status?: 'ACTIVE' | 'INACTIVE' }) => {
+    if (saving) return;
     try {
+      setSaving(true);
       if (editClientGroup?.id) {
         await clientGroupsApi.update(editClientGroup.id, form);
         toast.success("Guruh muvaffaqiyatli yangilandi");
@@ -123,27 +131,9 @@ export function ClientGroupsPage() {
       fetchClientGroups();
     } catch (error: any) {
       console.error("Guruhni saqlashda xatolik:", error);
-      let message = "Guruhni saqlashda xatolik yuz berdi";
-      if (error?.data?.message) {
-        message = error.data.message;
-      } else if (error?.message) {
-        message = error.message;
-      }
-      if (error?.data?.errors) {
-        const errors = error.data.errors;
-        const errorMessages = Object.values(errors).flat().filter((msg: any): msg is string => typeof msg === 'string');
-        if (errorMessages.length > 0) {
-          toast.error(`Validatsiya xatosi:\n${errorMessages.join('\n')}`, { duration: 6000 });
-        } else {
-          toast.error(message, { duration: 5000 });
-        }
-      } else if (message.includes('allaqachon mavjud')) {
-        toast.error("Bu nomli guruh allaqachon mavjud", { duration: 5000 });
-      } else if (message.includes('Network Error') || message.includes('fetch')) {
-        toast.error('Tarmoq xatosi: Serverga ulanib bo\'lmadi', { duration: 5000 });
-      } else {
-        toast.error(message, { duration: 5000 });
-      }
+      toast.error(getErrorMessage(error, "Guruhni saqlashda xatolik yuz berdi"), { duration: 6000 });
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -155,19 +145,9 @@ export function ClientGroupsPage() {
       fetchClientGroups();
     } catch (error: any) {
       console.error("Guruhni o'chirishda xatolik:", error);
-      let message = "Guruhni o'chirishda xatolik yuz berdi";
-      if (error?.data?.message) {
-        message = error.data.message;
-      } else if (error?.message) {
-        message = error.message;
-      }
-      toast.error(message, { duration: 5000 });
+      toast.error(getErrorMessage(error, "Guruhni o'chirishda xatolik yuz berdi"), { duration: 5000 });
     }
   };
-
-  if (loading) {
-    return <div className="flex items-center justify-center h-64"><div className="text-muted-foreground">Yuklanmoqda...</div></div>;
-  }
 
   return (
     <div className="space-y-4">
@@ -194,14 +174,14 @@ export function ClientGroupsPage() {
           <option value="ACTIVE">Faol</option>
           <option value="INACTIVE">Nofaol</option>
         </select>
-        <button
+        {canCreate && <button
           type="button"
           onClick={() => { setEditClientGroup(null); setShowModal(true); }}
           className="px-4 py-2.5 rounded-xl bg-blue-600 text-white text-sm hover:bg-blue-700 transition-colors flex items-center gap-2 font-medium"
         >
           <Plus size={16} />
           <span className="hidden sm:inline">Yangi guruh</span>
-        </button>
+        </button>}
       </div>
 
       <div className="bg-white dark:bg-slate-800 rounded-2xl border border-border shadow-sm overflow-hidden">
@@ -215,7 +195,10 @@ export function ClientGroupsPage() {
             </tr>
           </thead>
           <tbody className="divide-y divide-border">
-            {clientGroups.map(group => (
+            {loading && (
+              <tr><td colSpan={4} className="px-6 py-10 text-center text-muted-foreground">Yuklanmoqda...</td></tr>
+            )}
+            {!loading && clientGroups.map(group => (
               <tr key={group.id} className="hover:bg-muted/30 transition-colors">
                 <td className="px-6 py-4">
                   <div className="flex items-center gap-3">
@@ -237,25 +220,25 @@ export function ClientGroupsPage() {
                 </td>
                 <td className="px-6 py-4 text-right">
                   <div className="flex justify-end gap-2">
-                    <button
+                    {canUpdate && <button
                       type="button"
                       onClick={() => { setEditClientGroup(group); setShowModal(true); }}
                       className="p-2 hover:bg-muted rounded-lg text-muted-foreground transition-colors">
                       <Edit size={18} />
-                    </button>
-                    <button
+                    </button>}
+                    {canDelete && <button
                       type="button"
                       onClick={() => setDeleteClientGroupId(group.id)}
                       className="p-2 hover:bg-red-50 rounded-lg text-red-600 transition-colors">
                       <Trash2 size={18} />
-                    </button>
+                    </button>}
                   </div>
                 </td>
               </tr>
             ))}
           </tbody>
         </table>
-        {clientGroups.length === 0 && (
+        {!loading && clientGroups.length === 0 && (
           <div className="text-center py-10 text-muted-foreground">
             <UsersRound size={48} className="mx-auto mb-3 opacity-30" />
             <p className="text-base">Mijoz guruhlari topilmadi</p>
@@ -279,6 +262,7 @@ export function ClientGroupsPage() {
           clientGroup={editClientGroup}
           onClose={() => { setShowModal(false); setEditClientGroup(null); }}
           onSave={handleSave}
+          saving={saving}
         />
       )}
 

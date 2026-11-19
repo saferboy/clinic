@@ -1,4 +1,5 @@
 import { api } from './client';
+import type { ApiResponse } from './client';
 
 export interface UserRole {
   id: number;
@@ -46,11 +47,6 @@ interface PaginatedData {
   };
 }
 
-interface ApiResponse<T> {
-  success: boolean;
-  message: string;
-  data: T;
-}
 
 export const userRolesApi = {
   findMany: (query?: UserRolesQuery) => {

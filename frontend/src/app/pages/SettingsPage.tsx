@@ -1,8 +1,11 @@
 import { useState, useEffect, useRef } from 'react';
 import { Save, Building2, User, Bell, Loader2, Eye, EyeOff } from 'lucide-react';
-import { useAuth } from '../contexts/AuthContext';
+import { useAuth, hasPermission } from '../contexts/AuthContext';
+import { getErrorMessage } from '../utils/errors';
+import { normalizePhone, validatePhone } from '../utils/phone';
 import { clinicSettingsApi, ClinicSettings } from '../api/clinic-settings.service';
 import { toast } from 'sonner';
+import { validatePassword } from '../utils/password';
 
 type Tab = 'profile' | 'clinic' | 'notifications';
 
@@ -52,6 +55,9 @@ export function SettingsPage() {
   const [activeTab, setActiveTab] = useState<Tab>('profile');
   const [isSaving, setIsSaving] = useState(false);
   const { currentUser, updateProfile, changePassword } = useAuth();
+  // Klinika tabi faqat settings:update ruxsati borlarga
+  const canEditClinic = hasPermission(currentUser, 'settings', 'update');
+  const visibleTabs = tabs.filter(t => t.id !== 'clinic' || canEditClinic);
 
   // Profile form state
   const [profileForm, setProfileForm] = useState({
@@ -141,7 +147,12 @@ export function SettingsPage() {
           updateData.email = profileForm.email.trim();
         }
         if (profileForm.phone?.trim()) {
-          updateData.phone = profileForm.phone.trim();
+          const phoneError = validatePhone(profileForm.phone);
+          if (phoneError) {
+            toast.error(phoneError);
+            return;
+          }
+          updateData.phone = normalizePhone(profileForm.phone);
         }
 
         // Agar hech narsa to'ldirilmagan bo'lsa va parol ham yo'q bo'lsa
@@ -150,13 +161,13 @@ export function SettingsPage() {
 
         if (!hasProfileChanges && !hasPasswordChanges) {
           toast.info('O\'zgartirish uchun ma\'lumot kiriting');
-          setIsSaving(false);
           return;
         }
 
         // Profil ma'lumotlarini yangilash
         if (hasProfileChanges) {
           await updateProfile(updateData);
+          toast.success('Profil yangilandi');
         }
 
         // Agar parol maydonlari to'ldirilgan bo'lsa, parolni ham o'zgartirish
@@ -169,39 +180,31 @@ export function SettingsPage() {
             toast.error('Yangi parollar mos kelmadi');
             return;
           }
-          // Backend validatsiyasi: 3+ belgi
-          if (passwordForm.newPassword.length <= 3) {
-            toast.error('Parol kamida 3 belgidan ko\'p bo\'lishi kerak');
+          const pwError = validatePassword(passwordForm.newPassword);
+          if (pwError) {
+            toast.error(pwError);
             return;
           }
 
           await changePassword(passwordForm.oldPassword, passwordForm.newPassword);
           setPasswordForm({ oldPassword: '', newPassword: '', confirmPassword: '' });
+          toast.success('Parol muvaffaqiyatli o\'zgartirildi');
         }
       } catch (error: any) {
-        console.error('Profile update error - FULL:', JSON.stringify(error, null, 2));
-        console.error('Profile update error - data:', error?.data);
-        console.error('Profile update error - message:', error?.message);
-        
-        // Backend xato formatini to'g'ri o'qish (validation errors array bo'lishi mumkin)
-        const errorData = error?.data;
-        let errorMessage = 'Xatolik yuz berdi';
-        
-        if (errorData?.message) {
-          if (Array.isArray(errorData.message)) {
-            errorMessage = errorData.message.join(', ');
-          } else {
-            errorMessage = errorData.message;
-          }
-        } else if (error?.message) {
-          errorMessage = error.message;
-        }
-        
-        toast.error(errorMessage);
+        console.error('Profile update error:', error);
+        toast.error(getErrorMessage(error));
       } finally {
         setIsSaving(false);
       }
     } else if (activeTab === 'clinic') {
+      if (!canEditClinic) return;
+      if (clinicForm.phone.trim()) {
+        const phoneError = validatePhone(clinicForm.phone);
+        if (phoneError) {
+          toast.error(phoneError);
+          return;
+        }
+      }
       setClinicLoading(true);
       try {
         const res = await clinicSettingsApi.update({
@@ -218,7 +221,7 @@ export function SettingsPage() {
           toast.success('Klinika sozlamalari saqlandi');
         }
       } catch (e: any) {
-        toast.error(e?.message || 'Xatolik yuz berdi');
+        toast.error(getErrorMessage(e));
       } finally {
         setClinicLoading(false);
       }
@@ -385,7 +388,7 @@ export function SettingsPage() {
         {/* Tabs */}
         <div className="sm:w-48 flex-shrink-0">
           <div className="bg-white dark:bg-slate-800 rounded-2xl border border-border p-2 space-y-0.5">
-            {tabs.map(tab => (
+            {visibleTabs.map(tab => (
               <button
                 key={tab.id}
                 onClick={() => setActiveTab(tab.id)}

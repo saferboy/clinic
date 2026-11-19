@@ -1,7 +1,7 @@
 import { Bell, Moon, Sun, Menu, ChevronDown, Clock } from 'lucide-react';
 import { useState } from 'react';
 import { useAuth } from '../../contexts/AuthContext';
-import { getStatusLabel } from '../../mockData';
+import { getStatusLabel } from '../../utils/labels';
 import { useNavigate } from 'react-router';
 
 interface HeaderProps {

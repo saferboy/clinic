@@ -1,4 +1,21 @@
-const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:3000/api';
+export const API_BASE_URL: string = import.meta.env.VITE_API_BASE_URL || 'http://localhost:9000/api';
+
+/** Backend standart javob formati */
+export interface ApiPagination {
+  page: number;
+  limit: number;
+  total: number;
+  totalPages: number;
+  hasNextPage?: boolean;
+  hasPrevPage?: boolean;
+}
+
+export interface ApiResponse<T> {
+  success: boolean;
+  message: string;
+  data: T;
+  pagination?: ApiPagination;
+}
 
 interface ApiRequestOptions {
   method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
@@ -43,7 +60,6 @@ export class ApiClient {
     return {
       'Content-Type': 'application/json',
       'Accept': 'application/json',
-      'credentials': 'include',
     };
   }
 
@@ -102,6 +118,70 @@ export class ApiClient {
     }
   }
 
+  /**
+   * Xato javobdan Error obyektini yasash (status + data bilan)
+   */
+  private async buildError(response: Response): Promise<Error> {
+    const errorData = await response.json().catch(() => null);
+    const rawMessage = errorData?.message;
+    const message = Array.isArray(rawMessage) ? rawMessage.join(', ') : rawMessage;
+    const error = new Error(
+      message || errorData?.error || errorData?.statusCode?.toString() || `HTTP error! status: ${response.status}`
+    );
+    (error as any).status = response.status;
+    (error as any).data = errorData;
+    return error;
+  }
+
+  /**
+   * Javobni tekshirish: ok bo'lmasa xato, aks holda JSON
+   */
+  private async handleResponse<T>(response: Response): Promise<T> {
+    if (!response.ok) {
+      throw await this.buildError(response);
+    }
+    if (response.status === 204) return undefined as T;
+    return (await response.json()) as T;
+  }
+
+  /**
+   * fetch + 401 bo'lsa token yangilab qayta yuborish
+   */
+  private async fetchWithRefresh(
+    url: string,
+    config: RequestInit,
+    requestHeaders: Record<string, string>,
+    allowRefresh: boolean,
+  ): Promise<Response> {
+    const response = await fetch(url, config);
+    if (response.status !== 401 || !allowRefresh) return response;
+
+    let newToken: string;
+    if (isRefreshing) {
+      // Agar allaqachon refresh jarayonida bo'lsa, navbatga qo'shish
+      newToken = await new Promise<string>((resolve, reject) => {
+        failedQueue.push({ resolve, reject });
+      });
+    } else {
+      isRefreshing = true;
+      try {
+        newToken = await this.refreshAccessToken();
+        processQueue(null, newToken);
+      } catch (refreshError) {
+        processQueue(refreshError, null);
+        // Login sahifasiga redirect qilish
+        window.location.href = '/login';
+        throw refreshError;
+      } finally {
+        isRefreshing = false;
+      }
+    }
+
+    // Yangi token bilan qayta urinish
+    requestHeaders.Authorization = `Bearer ${newToken}`;
+    return fetch(url, { ...config, headers: requestHeaders });
+  }
+
   async request<T>(endpoint: string, options: ApiRequestOptions = {}): Promise<T> {
     const {
       method = 'GET',
@@ -122,66 +202,53 @@ export class ApiClient {
     const config: RequestInit = {
       method,
       headers: requestHeaders,
-      body: body ? JSON.stringify(body) : undefined,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
       signal,
     };
 
     try {
-      let response = await fetch(url, config);
-
-      // 401 Unauthorized - token refresh kerak
-      if (response.status === 401 && requiresAuth && !skipAuthRefresh) {
-        if (isRefreshing) {
-          // Agar allaqachon refresh jarayonida bo'lsa, navbatga qo'shish
-          return new Promise<T>((resolve, reject) => {
-            failedQueue.push({
-              resolve: (token: string) => {
-                requestHeaders.Authorization = `Bearer ${token}`;
-                fetch(url, { ...config, headers: requestHeaders })
-                  .then(res => res.json())
-                  .then(data => resolve(data as T))
-                  .catch(err => reject(err));
-              },
-              reject,
-            });
-          });
-        }
-
-        isRefreshing = true;
-
-        try {
-          const newToken = await this.refreshAccessToken();
-          processQueue(null, newToken);
-
-          // Yangi token bilan qayta urinish
-          requestHeaders.Authorization = `Bearer ${newToken}`;
-          response = await fetch(url, config);
-        } catch (refreshError) {
-          processQueue(refreshError, null);
-          // Login sahifasiga redirect qilish
-          window.location.href = '/login';
-          throw refreshError;
-        } finally {
-          isRefreshing = false;
-        }
-      }
-
-      if (!response.ok) {
-        const errorData = await response.json().catch(() => null);
-        const error = new Error(
-          errorData?.message || errorData?.error || errorData?.statusCode?.toString() || `HTTP error! status: ${response.status}`
-        );
-        (error as any).status = response.status;
-        (error as any).data = errorData;
-        throw error;
-      }
-
-      return await response.json();
+      const response = await this.fetchWithRefresh(url, config, requestHeaders, requiresAuth && !skipAuthRefresh);
+      return await this.handleResponse<T>(response);
     } catch (error: any) {
       if (error?.name === 'AbortError') throw error;
       console.error(`API request failed: ${method} ${endpoint}`, error);
       throw error;
     }
+  }
+
+  /**
+   * Fayl yuklab olish (Excel va h.k.) - Blob + Content-Disposition dagi fayl nomi
+   */
+  async download(
+    endpoint: string,
+    method: 'GET' | 'POST' = 'GET',
+    body?: unknown,
+  ): Promise<{ blob: Blob; filename: string | null }> {
+    const url = `${this.baseUrl}${endpoint}`;
+    const requestHeaders: Record<string, string> = {
+      Accept: '*/*',
+      ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      ...this.getAuthHeaders(),
+    };
+    const config: RequestInit = {
+      method,
+      headers: requestHeaders,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    };
+
+    const response = await this.fetchWithRefresh(url, config, requestHeaders, true);
+    if (!response.ok) {
+      throw await this.buildError(response);
+    }
+
+    const blob = await response.blob();
+    const disposition = response.headers.get('Content-Disposition') || '';
+    let filename: string | null = null;
+    const utfMatch = disposition.match(/filename\*=UTF-8''([^;]+)/i);
+    const plainMatch = disposition.match(/filename="?([^";]+)"?/i);
+    if (utfMatch) filename = decodeURIComponent(utfMatch[1]);
+    else if (plainMatch) filename = plainMatch[1];
+    return { blob, filename };
   }
 
   get<T>(endpoint: string, requiresAuth: boolean = false, signal?: AbortSignal) {
@@ -206,3 +273,17 @@ export class ApiClient {
 }
 
 export const api = new ApiClient(API_BASE_URL);
+
+/**
+ * Blob ni brauzerda fayl sifatida yuklab olish
+ */
+export function saveBlob(blob: Blob, filename: string) {
+  const blobUrl = window.URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = blobUrl;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => window.URL.revokeObjectURL(blobUrl), 1000);
+}

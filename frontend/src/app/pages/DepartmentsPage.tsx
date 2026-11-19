@@ -5,6 +5,8 @@ import { BaseModal } from '../components/ui/BaseModal';
 import { PaginationBar } from '../components/ui/PaginationBar';
 import { departmentsApi, Department } from '../api/departments.service';
 import { toast } from 'sonner';
+import { getErrorMessage } from '../utils/errors';
+import { usePermissions } from '../contexts/AuthContext';
 import {
   AlertDialog,
   AlertDialogAction,
@@ -16,9 +18,10 @@ import {
   AlertDialogTitle,
 } from '../components/ui/alert-dialog';
 
-function DepartmentModal({ department, onClose, onSave }: {
+function DepartmentModal({ department, onClose, onSave, saving }: {
   department: Partial<Department> | null;
   onClose: () => void;
+  saving: boolean;
   onSave: (dto: { name: string; description?: string; status?: 'ACTIVE' | 'INACTIVE' }) => void;
 }) {
   const [form, setForm] = useState({
@@ -32,7 +35,8 @@ function DepartmentModal({ department, onClose, onSave }: {
       title={department?.id ? "Bo'limni tahrirlash" : "Yangi bo'lim"}
       onClose={onClose}
       size="md"
-      onSave={() => onSave(form)}
+      saveLoading={saving}
+      onSave={() => { if (!saving) onSave(form); }}
     >
       <div>
         <label className="text-sm font-medium mb-1 block">Bo'lim nomi *</label>
@@ -67,6 +71,8 @@ export function DepartmentsPage() {
   const [pagination, setPagination] = useState({ page: 1, limit: 7, total: 0, totalPages: 0 });
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'ACTIVE' | 'INACTIVE'>('ALL');
   const fetchAbortRef = useRef<AbortController | null>(null);
+  const [saving, setSaving] = useState(false);
+  const { canCreate, canUpdate, canDelete } = usePermissions('department');
 
   const fetchDepartments = async () => {
     if (fetchAbortRef.current) fetchAbortRef.current.abort();
@@ -89,7 +95,7 @@ export function DepartmentsPage() {
     } catch (error) {
       if (signal.aborted) return;
       console.error("Bo'limlarni yuklashda xatolik:", error);
-      toast.error("Bo'limlarni yuklashda xatolik yuz berdi");
+      toast.error(getErrorMessage(error, "Bo'limlarni yuklashda xatolik yuz berdi"));
     } finally {
       if (!signal.aborted) setLoading(false);
     }
@@ -105,7 +111,9 @@ export function DepartmentsPage() {
   }, [pagination.page, search, statusFilter]);
 
   const handleSave = async (form: { name: string; description?: string; status?: 'ACTIVE' | 'INACTIVE' }) => {
+    if (saving) return;
     try {
+      setSaving(true);
       if (editDepartment?.id) {
         await departmentsApi.update(editDepartment.id, form);
         toast.success("Bo'lim muvaffaqiyatli yangilandi");
@@ -118,33 +126,9 @@ export function DepartmentsPage() {
       fetchDepartments();
     } catch (error: any) {
       console.error("Bo'limni saqlashda xatolik:", error);
-
-      let message = "Bo'limni saqlashda xatolik yuz berdi";
-
-      if (error?.data?.message) {
-        message = error.data.message;
-      } else if (error?.message) {
-        message = error.message;
-      }
-
-      if (error?.data?.errors) {
-        const errors = error.data.errors;
-        const errorMessages = Object.values(errors)
-          .flat()
-          .filter((msg: any): msg is string => typeof msg === 'string');
-        
-        if (errorMessages.length > 0) {
-          toast.error(`Validatsiya xatosi:\n${errorMessages.join('\n')}`, { duration: 6000 });
-        } else {
-          toast.error(message, { duration: 5000 });
-        }
-      } else if (message.includes('DEPT_001') || message.includes('allaqachon')) {
-        toast.error("Bu nomli bo'lim allaqachon mavjud", { duration: 5000 });
-      } else if (message.includes('Network Error') || message.includes('fetch')) {
-        toast.error('Tarmoq xatosi: Serverga ulanib bo\'lmadi', { duration: 5000 });
-      } else {
-        toast.error(message, { duration: 5000 });
-      }
+      toast.error(getErrorMessage(error, "Bo'limni saqlashda xatolik yuz berdi"), { duration: 6000 });
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -156,19 +140,9 @@ export function DepartmentsPage() {
       fetchDepartments();
     } catch (error: any) {
       console.error("Bo'limni o'chirishda xatolik:", error);
-      let message = "Bo'limni o'chirishda xatolik yuz berdi";
-      if (error?.data?.message) {
-        message = error.data.message;
-      } else if (error?.message) {
-        message = error.message;
-      }
-      toast.error(message, { duration: 5000 });
+      toast.error(getErrorMessage(error, "Bo'limni o'chirishda xatolik yuz berdi"), { duration: 5000 });
     }
   };
-
-  if (loading) {
-    return <div className="flex items-center justify-center h-64"><div className="text-muted-foreground">Yuklanmoqda...</div></div>;
-  }
 
   return (
     <div className="space-y-4">
@@ -176,12 +150,12 @@ export function DepartmentsPage() {
         <h3 className="font-semibold text-xl text-foreground">
           {statusFilter === 'ALL' ? "Barcha bo'limlar" : statusFilter === 'ACTIVE' ? "Faol bo'limlar" : "Nofaol bo'limlar"} ({pagination.total} ta)
         </h3>
-        <button
+        {canCreate && <button
           onClick={() => { setEditDepartment(null); setShowModal(true); }}
           className="px-5 py-3 rounded-xl bg-blue-600 text-white text-base hover:bg-blue-700 transition-colors flex items-center gap-2 font-medium">
           <Plus size={18} />
           Yangi bo'lim
-        </button>
+        </button>}
       </div>
 
       {/* Search */}
@@ -197,7 +171,7 @@ export function DepartmentsPage() {
       {/* Status Filter */}
       <div className="flex gap-2">
         <button
-          onClick={() => setStatusFilter('ALL')}
+          onClick={() => { setStatusFilter('ALL'); setPagination(p => ({ ...p, page: 1 })); }}
           className={`px-5 py-2.5 rounded-xl text-base font-medium transition-colors ${
             statusFilter === 'ALL'
               ? 'bg-blue-600 text-white'
@@ -206,7 +180,7 @@ export function DepartmentsPage() {
           Barchasi
         </button>
         <button
-          onClick={() => setStatusFilter('ACTIVE')}
+          onClick={() => { setStatusFilter('ACTIVE'); setPagination(p => ({ ...p, page: 1 })); }}
           className={`px-5 py-2.5 rounded-xl text-base font-medium transition-colors flex items-center gap-2 ${
             statusFilter === 'ACTIVE'
               ? 'bg-green-600 text-white'
@@ -216,7 +190,7 @@ export function DepartmentsPage() {
           Faol
         </button>
         <button
-          onClick={() => setStatusFilter('INACTIVE')}
+          onClick={() => { setStatusFilter('INACTIVE'); setPagination(p => ({ ...p, page: 1 })); }}
           className={`px-5 py-2.5 rounded-xl text-base font-medium transition-colors flex items-center gap-2 ${
             statusFilter === 'INACTIVE'
               ? 'bg-gray-600 text-white'
@@ -239,7 +213,10 @@ export function DepartmentsPage() {
             </tr>
           </thead>
           <tbody className="divide-y divide-border">
-            {departments.map(dept => (
+            {loading && (
+              <tr><td colSpan={4} className="px-6 py-10 text-center text-muted-foreground">Yuklanmoqda...</td></tr>
+            )}
+            {!loading && departments.map(dept => (
               <tr key={dept.id} className="hover:bg-muted/30 transition-colors">
                 <td className="px-6 py-4">
                   <div className="flex items-center gap-3">
@@ -263,23 +240,23 @@ export function DepartmentsPage() {
                 </td>
                 <td className="px-6 py-4 text-right">
                   <div className="flex justify-end gap-2">
-                    <button
+                    {canUpdate && <button
                       onClick={() => { setEditDepartment(dept); setShowModal(true); }}
                       className="p-2 hover:bg-muted rounded-lg text-muted-foreground transition-colors">
                       <Edit size={18} />
-                    </button>
-                    <button
+                    </button>}
+                    {canDelete && <button
                       onClick={() => setDeleteDepartmentId(dept.id)}
                       className="p-2 hover:bg-red-50 rounded-lg text-red-600 transition-colors">
                       <Trash2 size={18} />
-                    </button>
+                    </button>}
                   </div>
                 </td>
               </tr>
             ))}
           </tbody>
         </table>
-        {departments.length === 0 && (
+        {!loading && departments.length === 0 && (
           <div className="text-center py-10 text-muted-foreground">
             <Building2 size={48} className="mx-auto mb-3 opacity-30" />
             <p className="text-base">Bo'limlar topilmadi</p>
@@ -304,6 +281,7 @@ export function DepartmentsPage() {
           department={editDepartment}
           onClose={() => { setShowModal(false); setEditDepartment(null); }}
           onSave={handleSave}
+          saving={saving}
         />
       )}
 

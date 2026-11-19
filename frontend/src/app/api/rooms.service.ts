@@ -1,4 +1,5 @@
 import { api } from './client';
+import type { ApiResponse } from './client';
 import type { Room } from '../types';
 
 export interface CreateRoomDto {
@@ -35,19 +36,7 @@ export interface RoomsQuery {
   sortOrder?: 'asc' | 'desc';
 }
 
-export interface ApiResponse<T> {
-  success: boolean;
-  message: string;
-  data: T;
-  pagination?: {
-    page: number;
-    limit: number;
-    total: number;
-    totalPages: number;
-    hasNextPage: boolean;
-    hasPrevPage: boolean;
-  };
-}
+export type { ApiResponse };
 
 export interface RoomStats {
   total: number;

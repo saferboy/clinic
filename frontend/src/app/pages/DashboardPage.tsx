@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router';
 import {
   LineChart, Line, PieChart, Pie, Cell,
@@ -12,6 +12,8 @@ import {
 import { dashboardApi, DashboardPeriod, DashboardMetrics } from '../api/dashboard.service';
 import { api } from '../api/client';
 import { toast } from 'sonner';
+import { getErrorMessage } from '../utils/errors';
+import { useAuth, hasPermission } from '../contexts/AuthContext';
 
 function formatCurrency(v: number) {
   if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(1)}M so'm`;
@@ -85,6 +87,10 @@ function AlertCard({ label, value, icon, bg, textColor }: {
 
 export function DashboardPage() {
   const navigate = useNavigate();
+  const { currentUser } = useAuth();
+  // Ruxsat bo'lmagan endpointlarga so'rov yuborilmaydi (403 va konsol xatolari bo'lmasin)
+  const can = (resource: string) => hasPermission(currentUser, resource, 'read');
+  const skip = Promise.resolve(null);
   const [period, setPeriod] = useState<DashboardPeriod>('month');
   const [loading, setLoading] = useState(true);
 
@@ -95,37 +101,46 @@ export function DashboardPage() {
   const [recentVisits, setRecentVisits] = useState<any[]>([]);
   const [extraStats, setExtraStats] = useState({ services: 0, departments: 0 });
 
+  // Tez davr almashtirishda eski javoblar yangisini bosib ketmasligi uchun
+  const requestIdRef = useRef(0);
+
   const loadDashboard = async (p: DashboardPeriod) => {
+    const requestId = ++requestIdRef.current;
     setLoading(true);
-    try {
-      const [metricsRes, todayRes, clientRes, roomRes, visitsRes, servicesRes, deptsRes] =
-        await Promise.all([
-          dashboardApi.getMetrics(p) as any,
-          dashboardApi.getMetrics('today') as any,
-          api.get<any>('/clients/stats', true),
-          api.get<any>('/rooms/stats', true),
-          api.get<any>('/visits?limit=6&sortBy=visit_date&sortOrder=desc', true),
-          api.get<any>('/services?limit=1&status=ACTIVE', true),
-          api.get<any>('/departments?limit=1&status=ACTIVE', true),
-        ]);
+    // allSettled: bitta endpoint (masalan, ruxsat yo'qligi sababli 403) butun dashboardni buzmasin
+    const results = await Promise.allSettled([
+      can('report') ? (dashboardApi.getMetrics(p) as Promise<any>) : skip,
+      can('report') ? (dashboardApi.getMetrics('today') as Promise<any>) : skip,
+      can('client') ? api.get<any>('/clients/stats', true) : skip,
+      can('room') ? api.get<any>('/rooms/stats', true) : skip,
+      can('visit') ? api.get<any>('/visits?limit=6&sortBy=visit_date&sortOrder=desc', true) : skip,
+      can('service') ? api.get<any>('/services?limit=1&status=ACTIVE', true) : skip,
+      can('department') ? api.get<any>('/departments?limit=1&status=ACTIVE', true) : skip,
+    ]);
+    if (requestId !== requestIdRef.current) return;
 
-      if (metricsRes?.success) setMetrics(metricsRes.data);
-      if (todayRes?.success) setTodayAlerts(todayRes.data?.alerts);
-      if (clientRes?.success) setClientStats(clientRes.data);
-      if (roomRes?.success) setRoomStats(roomRes.data);
+    const val = (i: number): any => (results[i].status === 'fulfilled' ? (results[i] as PromiseFulfilledResult<any>).value : null);
+    const [metricsRes, todayRes, clientRes, roomRes, visitsRes, servicesRes, deptsRes] = results.map((_, i) => val(i));
 
-      const visits = visitsRes?.data || [];
-      setRecentVisits(Array.isArray(visits) ? visits : []);
+    setMetrics(metricsRes?.success ? metricsRes.data : null);
+    setTodayAlerts(todayRes?.success ? todayRes.data?.alerts : null);
+    setClientStats(clientRes?.success ? clientRes.data : null);
+    setRoomStats(roomRes?.success ? roomRes.data : null);
 
-      setExtraStats({
-        services: servicesRes?.pagination?.total ?? 0,
-        departments: deptsRes?.pagination?.total ?? 0,
-      });
-    } catch (e: any) {
-      toast.error('Ma\'lumotlarni yuklashda xatolik');
-    } finally {
-      setLoading(false);
+    const visits = visitsRes?.data || [];
+    setRecentVisits(Array.isArray(visits) ? visits : []);
+
+    setExtraStats({
+      services: servicesRes?.pagination?.total ?? 0,
+      departments: deptsRes?.pagination?.total ?? 0,
+    });
+
+    // 403 (ruxsat yo'q) xatolarini jim o'tkazamiz; boshqa xatolar haqida bitta xabar
+    const otherFailures = results.filter(r => r.status === 'rejected' && (r as PromiseRejectedResult).reason?.status !== 403);
+    if (otherFailures.length > 0) {
+      toast.error(getErrorMessage((otherFailures[0] as PromiseRejectedResult).reason, 'Ba\'zi ma\'lumotlarni yuklashda xatolik'));
     }
+    setLoading(false);
   };
 
   useEffect(() => { loadDashboard(period); }, [period]);

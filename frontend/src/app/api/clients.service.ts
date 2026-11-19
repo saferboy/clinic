@@ -1,4 +1,5 @@
 import { api } from './client';
+import type { ApiResponse } from './client';
 
 export interface Client {
   id: number;
@@ -56,14 +57,15 @@ export interface CreateClientDto {
 export interface UpdateClientDto {
   full_name?: string;
   phone?: string;
-  group_id?: number;
+  /** null — guruhdan chiqarish */
+  group_id?: number | null;
   gender?: 'MALE' | 'FEMALE' | 'OTHER';
-  date_of_birth?: string;
-  region_id?: number;
-  district_id?: number;
-  address?: string;
-  source_id?: number;
-  description?: string;
+  date_of_birth?: string | null;
+  region_id?: number | null;
+  district_id?: number | null;
+  address?: string | null;
+  source_id?: number | null;
+  description?: string | null;
   status?: 'ACTIVE' | 'INACTIVE' | 'ARCHIVED';
 }
 
@@ -83,18 +85,41 @@ export interface ClientsQuery {
   sortOrder?: 'asc' | 'desc';
 }
 
-export interface ApiResponse<T> {
-  success: boolean;
-  message: string;
-  data: T;
-  pagination?: {
-    page: number;
-    limit: number;
-    total: number;
-    totalPages: number;
-    hasNextPage: boolean;
-    hasPrevPage: boolean;
-  };
+export type { ApiResponse };
+
+/** GET /clients/:id/balance — balance > 0 avans, balance < 0 qarz */
+export interface ClientBalance {
+  clientId: number;
+  balance: number;
+  totalPrepaid: number;
+  totalPaid: number;
+  totalRefund: number;
+  totalCharged: number;
+  totalDebt: number;
+  prepaidCount: number;
+  paymentCount: number;
+  visitTotalAmount: number;
+  visitPaidAmount: number;
+}
+
+export interface ClientVisitRow {
+  id: number;
+  status: string;
+  total_amount: number;
+  paid_amount: number;
+  debt_amount: number;
+  visit_date: string;
+  description: string | null;
+  doctor: { id: number; full_name: string | null } | null;
+}
+
+export interface ClientPaymentRow {
+  id: number;
+  amount: number;
+  payment_type: 'INCOME' | 'OUTCOME';
+  payment_date: string;
+  description: string | null;
+  visit: { id: number; total_amount: number } | null;
 }
 
 export interface ClientStats {
@@ -108,6 +133,19 @@ export interface ClientStats {
 }
 
 export const clientsApi = {
+  /**
+   * Excel eksport (Blob)
+   */
+  exportExcel: (query?: { status?: string; gender?: string; group_id?: number; full_name?: string }) => {
+    const params = new URLSearchParams();
+    if (query?.status) params.set('status', query.status);
+    if (query?.gender) params.set('gender', query.gender);
+    if (query?.group_id) params.set('group_id', String(query.group_id));
+    if (query?.full_name) params.set('full_name', query.full_name);
+    const queryString = params.toString();
+    return api.download(`/clients/export${queryString ? `?${queryString}` : ''}`);
+  },
+
   /**
    * Mijozlar statistikasini olish
    */
@@ -176,7 +214,7 @@ export const clientsApi = {
    * Mijoz balansini olish
    */
   getBalance: (id: number) =>
-    api.get<ApiResponse<{ balance: number }>>(`/clients/${id}/balance`, true),
+    api.get<ApiResponse<ClientBalance>>(`/clients/${id}/balance`, true),
 
   /**
    * Mijoz tashriflarini olish
@@ -186,7 +224,7 @@ export const clientsApi = {
     if (query?.page) params.set('page', String(query.page));
     if (query?.limit) params.set('limit', String(query.limit));
     const queryString = params.toString();
-    return api.get<ApiResponse<Record<string, unknown>[]>>(`/clients/${id}/visits${queryString ? `?${queryString}` : ''}`, true);
+    return api.get<ApiResponse<ClientVisitRow[]>>(`/clients/${id}/visits${queryString ? `?${queryString}` : ''}`, true);
   },
 
   /**
@@ -197,7 +235,7 @@ export const clientsApi = {
     if (query?.page) params.set('page', String(query.page));
     if (query?.limit) params.set('limit', String(query.limit));
     const queryString = params.toString();
-    return api.get<ApiResponse<Record<string, unknown>[]>>(`/clients/${id}/payments${queryString ? `?${queryString}` : ''}`, true);
+    return api.get<ApiResponse<ClientPaymentRow[]>>(`/clients/${id}/payments${queryString ? `?${queryString}` : ''}`, true);
   },
 
   getGroups: () => api.get<{ success: boolean; message: string; data: { data: { id: number; name: string }[]; pagination: { total: number } } }>('/client-groups?limit=100', true),

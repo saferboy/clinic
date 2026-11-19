@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from 'react';
 import { useDebounce } from '../hooks/useDebounce';
-import { Plus, Edit, Trash2, Search, DollarSign } from 'lucide-react';
+import { Plus, Edit, Trash2, Search, DollarSign, UserCog } from 'lucide-react';
 import { PaginationBar } from '../components/ui/PaginationBar';
 import { BaseModal } from '../components/ui/BaseModal';
 import { formatCurrency } from '../utils/formatters';
@@ -9,6 +9,10 @@ import {
 } from '../api/services.service';
 import { departmentsApi, Department } from '../api/departments.service';
 import { toast } from 'sonner';
+import { MoneyInput } from '../components/ui/MoneyInput';
+import { getErrorMessage } from '../utils/errors';
+import { usePermissions } from '../contexts/AuthContext';
+import { ServiceRatesModal } from '../components/services/ServiceRatesModal';
 import {
   AlertDialog,
   AlertDialogAction,
@@ -40,7 +44,7 @@ function ServiceModal({ service, departments, onClose, onSave }: {
 }) {
   const [form, setForm] = useState({
     name: service?.name ?? '',
-    price: service?.price !== undefined ? String(service.price) : '',
+    price: (service?.price !== undefined ? Math.round(Number(service.price)) : '') as number | '',
     department_id: service?.department_id != null ? String(service.department_id) : '',
     duration_min: String(service?.duration_min ?? 30),
     description: service?.description ?? '',
@@ -50,17 +54,21 @@ function ServiceModal({ service, departments, onClose, onSave }: {
 
   const handleSubmit = async () => {
     if (!form.name.trim()) { toast.error('Xizmat nomi kiritilishi shart'); return; }
-    if (!form.price || Number(form.price) < 0) { toast.error('Narx kiritilishi shart'); return; }
+    if (form.price === '' || !Number.isInteger(Number(form.price)) || Number(form.price) < 0) { toast.error("Narx butun son bo'lishi kerak"); return; }
+    if (loading) return;
     setLoading(true);
-    await onSave({
-      name: form.name.trim(),
-      price: Number(form.price),
-      ...(form.department_id ? { department_id: Number(form.department_id) } : {}),
-      duration_min: Number(form.duration_min) || 30,
-      ...(form.description.trim() ? { description: form.description.trim() } : {}),
-      status: form.status,
-    });
-    setLoading(false);
+    try {
+      await onSave({
+        name: form.name.trim(),
+        price: Number(form.price),
+        ...(form.department_id ? { department_id: Number(form.department_id) } : {}),
+        duration_min: Math.round(Number(form.duration_min)) || 30,
+        ...(form.description.trim() ? { description: form.description.trim() } : {}),
+        status: form.status,
+      });
+    } finally {
+      setLoading(false);
+    }
   };
 
   return (
@@ -83,13 +91,11 @@ function ServiceModal({ service, departments, onClose, onSave }: {
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label className="text-sm font-medium mb-1 block">Narxi (so'm) *</label>
-              <input
-                type="number"
+              <MoneyInput
                 value={form.price}
-                onChange={e => setForm({ ...form, price: e.target.value })}
+                onChange={v => setForm({ ...form, price: v })}
                 className="w-full px-3 py-2 rounded-xl border border-border bg-background text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
                 placeholder="0"
-                min={0}
               />
             </div>
             <div>
@@ -150,15 +156,19 @@ function PriceModal({ service, onClose, onSave }: {
   onClose: () => void;
   onSave: (dto: UpdateServicePriceDto) => Promise<void>;
 }) {
-  const [price, setPrice] = useState(String(service.price));
+  const [price, setPrice] = useState<number | ''>(Math.round(Number(service.price)));
   const [reason, setReason] = useState('');
   const [loading, setLoading] = useState(false);
 
   const handleSubmit = async () => {
-    if (!price || Number(price) < 0) { toast.error("Narx noto'g'ri kiritildi"); return; }
+    if (price === '' || !Number.isInteger(Number(price)) || Number(price) < 0) { toast.error("Narx noto'g'ri kiritildi"); return; }
+    if (loading) return;
     setLoading(true);
-    await onSave({ price: Number(price), reason: reason.trim() || undefined });
-    setLoading(false);
+    try {
+      await onSave({ price: Number(price), reason: reason.trim() || undefined });
+    } finally {
+      setLoading(false);
+    }
   };
 
   return (
@@ -176,12 +186,10 @@ function PriceModal({ service, onClose, onSave }: {
       </p>
       <div>
         <label className="text-sm font-medium mb-1 block">Yangi narx (so'm) *</label>
-        <input
-          type="number"
+        <MoneyInput
           value={price}
-          onChange={e => setPrice(e.target.value)}
+          onChange={setPrice}
           className="w-full px-3 py-2 rounded-xl border border-border bg-background text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
-          min={0}
         />
       </div>
       <div>
@@ -215,6 +223,8 @@ export function ServicesPage() {
   const [priceService, setPriceService] = useState<BackendService | null>(null);
   const [deleteService, setDeleteService] = useState<BackendService | null>(null);
   const fetchAbortRef = useRef<AbortController | null>(null);
+  const [ratesService, setRatesService] = useState<BackendService | null>(null);
+  const { canCreate, canUpdate, canDelete } = usePermissions('service');
 
   useEffect(() => {
     departmentsApi.findAll().then(res => {
@@ -250,7 +260,7 @@ export function ServicesPage() {
       setActiveTotal(activeRes.pagination.total);
     } catch (error: any) {
       if (signal.aborted) return;
-      toast.error(error?.message || 'Xizmatlarni yuklashda xatolik');
+      toast.error(getErrorMessage(error, 'Xizmatlarni yuklashda xatolik'));
     } finally {
       if (!signal.aborted) setLoading(false);
     }
@@ -284,7 +294,7 @@ export function ServicesPage() {
         fetchServices();
       }
     } catch (e: any) {
-      toast.error(e?.message || 'Xatolik yuz berdi');
+      toast.error(getErrorMessage(e));
     }
   };
 
@@ -299,7 +309,7 @@ export function ServicesPage() {
         fetchServices();
       }
     } catch (e: any) {
-      toast.error(e?.message || 'Xatolik yuz berdi');
+      toast.error(getErrorMessage(e));
     }
   };
 
@@ -313,7 +323,7 @@ export function ServicesPage() {
         fetchServices();
       }
     } catch (e: any) {
-      toast.error(e?.message || 'Xatolik yuz berdi');
+      toast.error(getErrorMessage(e));
     }
   };
 
@@ -325,7 +335,7 @@ export function ServicesPage() {
       setDeleteService(null);
       fetchServices();
     } catch (e: any) {
-      toast.error(e?.message || 'Xatolik yuz berdi');
+      toast.error(getErrorMessage(e));
     }
   };
 
@@ -363,13 +373,13 @@ export function ServicesPage() {
           <option value="INACTIVE">Nofaol</option>
           <option value="ARCHIVED">Arxiv</option>
         </select>
-        <button
+        {canCreate && <button
           onClick={() => { setEditService(null); setShowModal(true); }}
           className="px-4 py-2.5 rounded-xl bg-blue-600 text-white text-sm hover:bg-blue-700 transition-colors flex items-center gap-2 font-medium whitespace-nowrap"
         >
           <Plus size={16} />
           Yangi xizmat
-        </button>
+        </button>}
       </div>
 
       {/* Stats */}
@@ -453,24 +463,33 @@ export function ServicesPage() {
                     <td className="px-4 py-3">
                       <div className="flex items-center gap-1">
                         <button
+                          title="Shifokor stavkalari"
+                          onClick={() => setRatesService(service)}
+                          className="p-1.5 hover:bg-purple-50 dark:hover:bg-purple-900/20 rounded-lg text-purple-500 transition-colors"
+                        >
+                          <UserCog size={15} />
+                        </button>
+                        {canUpdate && <button
                           title="Narxni yangilash"
                           onClick={() => setPriceService(service)}
                           className="p-1.5 hover:bg-blue-50 dark:hover:bg-blue-900/20 rounded-lg text-blue-500 transition-colors"
                         >
                           <DollarSign size={15} />
-                        </button>
-                        <button
+                        </button>}
+                        {canUpdate && <button
+                          title="Tahrirlash"
                           onClick={() => { setEditService(service); setShowModal(true); }}
                           className="p-1.5 hover:bg-muted rounded-lg text-muted-foreground transition-colors"
                         >
                           <Edit size={15} />
-                        </button>
-                        <button
+                        </button>}
+                        {canDelete && <button
+                          title="O'chirish"
                           onClick={() => setDeleteService(service)}
                           className="p-1.5 hover:bg-red-50 dark:hover:bg-red-900/20 rounded-lg text-red-500 transition-colors"
                         >
                           <Trash2 size={15} />
-                        </button>
+                        </button>}
                       </div>
                     </td>
                   </tr>
@@ -500,6 +519,15 @@ export function ServicesPage() {
           departments={departments}
           onClose={() => { setShowModal(false); setEditService(null); }}
           onSave={editService ? handleUpdate : handleCreate}
+        />
+      )}
+
+      {ratesService && (
+        <ServiceRatesModal
+          service={ratesService}
+          canEdit={canUpdate}
+          onClose={() => setRatesService(null)}
+          onChanged={() => fetchServices()}
         />
       )}
 

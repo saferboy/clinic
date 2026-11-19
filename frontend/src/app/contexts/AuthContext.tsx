@@ -1,7 +1,8 @@
 import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
-import { User, UserRole } from '../types';
-import { authService } from '../api/auth.service';
+import { User } from '../types';
+import { authService, mapBackendUser } from '../api/auth.service';
 import { toast } from 'sonner';
+import { getErrorMessage } from '../utils/errors';
 
 interface AuthContextType {
   currentUser: User | null;
@@ -10,6 +11,7 @@ interface AuthContextType {
   refreshAuth: () => Promise<void>;
   updateProfile: (data: { full_name?: string; email?: string; phone?: string }) => Promise<void>;
   changePassword: (oldPassword: string, newPassword: string) => Promise<void>;
+  /** Faqat ilova ochilganda (auth tekshiruvi) true bo'ladi */
   isLoading: boolean;
   error: string | null;
 }
@@ -25,19 +27,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     const initAuth = async () => {
       const stored = authService.getStoredAuth();
-      
+
       if (stored && stored.user) {
         // Token mavjud, lekin expire bo'lgan bo'lishi mumkin
         // Avval user ma'lumotlarini backend dan olishga harakat qilamiz
         try {
           const user = await authService.getMe();
-          setCurrentUser(user);
+          setCurrentUser(user as User);
         } catch (err) {
           // Token expire bo'lgan - refresh qilishga harakat
           try {
             await authService.refreshToken();
             const user = await authService.getMe();
-            setCurrentUser(user);
+            setCurrentUser(user as User);
           } catch {
             // Refresh ham muvaffaqiyatsiz - logout
             authService.logout();
@@ -45,28 +47,25 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           }
         }
       }
-      
+
       setIsLoading(false);
     };
 
     initAuth();
   }, []);
 
-  // Login
+  // Login - global isLoading o'zgartirilmaydi (aks holda GuestGuard LoginPage ni unmount qiladi)
   const login = async (login: string, password: string): Promise<boolean> => {
-    setIsLoading(true);
     setError(null);
 
     try {
       const user = await authService.login({ login, password });
-      setCurrentUser(user);
-      setIsLoading(false);
+      setCurrentUser(user as User);
       toast.success('Muvaffaqiyatli kirdingiz');
       return true;
     } catch (err: any) {
-      const errorMessage = err.message || 'Login yoki parol noto\'g\'ri';
+      const errorMessage = getErrorMessage(err, 'Login yoki parol noto\'g\'ri');
       setError(errorMessage);
-      setIsLoading(false);
       toast.error(errorMessage);
       return false;
     }
@@ -84,40 +83,31 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     try {
       await authService.refreshToken();
       const user = await authService.getMe();
-      setCurrentUser(user);
+      setCurrentUser(user as User);
     } catch (err) {
       console.error('Auth refresh failed:', err);
       throw err;
     }
   };
 
-  // Update profile
+  // Update profile - toast chaqiruvchi sahifada ko'rsatiladi
   const updateProfile = useCallback(async (data: { full_name?: string; email?: string; phone?: string }) => {
-    try {
-      const response = await authService.updateProfile(data);
-      if (response.success && response.data) {
-        const { password, ...userData } = response.data;
-        setCurrentUser(userData as User);
-        toast.success('Profil yangilandi');
-      }
-    } catch (err: any) {
-      const errorMessage = err.message || 'Profil yangilashda xatolik';
-      toast.error(errorMessage);
-      throw err;
+    const response = await authService.updateProfile(data);
+    if (response.success && response.data) {
+      setCurrentUser(prev => {
+        const mapped = mapBackendUser(response.data);
+        // Profil javobida role bo'lmasa, avvalgisini saqlab qolamiz
+        if (prev && (!response.data.role || !mapped.role?.permissions)) {
+          return { ...(mapped as User), role: prev.role };
+        }
+        return mapped as User;
+      });
     }
   }, []);
 
-  // Change password
+  // Change password - toast chaqiruvchi sahifada ko'rsatiladi
   const changePassword = useCallback(async (oldPassword: string, newPassword: string) => {
-    try {
-      await authService.changePassword(oldPassword, newPassword);
-      toast.success('Parol muvaffaqiyatli o\'zgartirildi');
-    } catch (err: any) {
-      // Xato xabarini backend dan olish
-      const errorMessage = err?.message || err?.data?.message || err?.response?.message || 'Parol o\'zgartirishda xatolik';
-      toast.error(errorMessage);
-      throw err;
-    }
+    await authService.changePassword(oldPassword, newPassword);
   }, []);
 
   return (
@@ -133,41 +123,73 @@ export function useAuth() {
   return ctx;
 }
 
-// Role-based access control - backend permissions asosida
-export function hasPermission(user: User | null, resource: string, action: string): boolean {
+// ─── RBAC: role.permissions JSON asosida ───────────────────────────────────
+
+export type PermissionAction = 'create' | 'read' | 'update' | 'delete';
+
+/**
+ * Permissions shakli: { resource: { create, read, update, delete } } yoki { all: true }
+ */
+export function hasPermission(user: User | null, resource: string, action: PermissionAction | string): boolean {
   if (!user) return false;
-  
+
   const permissions = user.role?.permissions;
-  
+
   // SuperAdmin - hamma narsaga ruxsat
   if (permissions?.all === true) return true;
-  
+
   // Specific permission tekshirish
   return permissions?.[resource]?.[action] === true;
 }
 
-// Role nomi bo'yicha access control (fallback)
-export function hasAccess(roleName: string | undefined, page: string): boolean {
-  if (!roleName) return false;
-  
-  const role = roleName as UserRole;
-  
-  const access: Record<string, UserRole[]> = {
-    dashboard: ['SuperAdmin', 'Admin', 'Doctor', 'Nurse', 'Receptionist', 'Accountant'],
-    clients: ['SuperAdmin', 'Admin', 'Doctor', 'Receptionist', 'Accountant'],
-    'client-groups': ['SuperAdmin', 'Admin', 'Doctor', 'Accountant'],
-    visits: ['SuperAdmin', 'Admin', 'Doctor', 'Nurse', 'Receptionist', 'Accountant'],
-    payments: ['SuperAdmin', 'Admin', 'Receptionist', 'Accountant'],
-    services: ['SuperAdmin', 'Admin', 'Doctor', 'Accountant'],
-    rooms: ['SuperAdmin', 'Admin', 'Doctor', 'Nurse', 'Receptionist'],
-    departments: ['SuperAdmin', 'Admin'],
-    sources: ['SuperAdmin', 'Admin'],
-    referrals: ['SuperAdmin', 'Admin', 'Receptionist'],
-     reports: ['SuperAdmin', 'Admin', 'Doctor', 'Receptionist', 'Accountant'],
-     settings: ['SuperAdmin', 'Admin'],
-     users: ['SuperAdmin', 'Admin'],
-     'user-roles': ['SuperAdmin', 'Admin'],
+/**
+ * Sahifa → kerakli ruxsat. null = har qanday autentifikatsiyadan o'tgan foydalanuvchi.
+ */
+export const PAGE_PERMISSIONS: Record<string, { resource: string; action: PermissionAction } | null> = {
+  dashboard: null,
+  clients: { resource: 'client', action: 'read' },
+  'client-groups': { resource: 'client-group', action: 'read' },
+  visits: { resource: 'visit', action: 'read' },
+  payments: { resource: 'payment', action: 'read' },
+  services: { resource: 'service', action: 'read' },
+  rooms: { resource: 'room', action: 'read' },
+  departments: { resource: 'department', action: 'read' },
+  sources: { resource: 'source', action: 'read' },
+  referrals: { resource: 'referral', action: 'read' },
+  reports: { resource: 'report', action: 'read' },
+  // Profil tabi hammaga ochiq; klinika tabi settings:update talab qiladi (SettingsPage ichida)
+  settings: null,
+  users: { resource: 'user', action: 'read' },
+  'user-roles': { resource: 'role', action: 'read' },
+};
+
+/** Sahifaga kirish huquqi (Sidebar va route guard uchun) */
+export function canAccessPage(user: User | null, page: string): boolean {
+  if (!user) return false;
+  // Audit jurnali backendda rol nomi bo'yicha cheklangan
+  if (page === 'audit-logs') return ['SuperAdmin', 'Admin'].includes(user.role?.name);
+  if (!(page in PAGE_PERMISSIONS)) return false;
+  const rule = PAGE_PERMISSIONS[page];
+  if (!rule) return true;
+  return hasPermission(user, rule.resource, rule.action);
+}
+
+/**
+ * @deprecated canAccessPage(user, page) dan foydalaning
+ */
+export function hasAccess(user: User | null, page: string): boolean {
+  return canAccessPage(user, page);
+}
+
+/**
+ * Resurs bo'yicha CRUD ruxsatlari (tugmalarni yashirish uchun)
+ */
+export function usePermissions(resource: string) {
+  const { currentUser } = useAuth();
+  return {
+    canCreate: hasPermission(currentUser, resource, 'create'),
+    canRead: hasPermission(currentUser, resource, 'read'),
+    canUpdate: hasPermission(currentUser, resource, 'update'),
+    canDelete: hasPermission(currentUser, resource, 'delete'),
   };
-  
-  return access[page]?.includes(role) ?? false;
 }

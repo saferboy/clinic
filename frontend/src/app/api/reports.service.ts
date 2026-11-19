@@ -1,10 +1,6 @@
 import { api } from './client';
+import type { ApiResponse } from './client';
 
-interface ApiResponse<T> {
-  success: boolean;
-  data: T;
-  message?: string;
-}
 
 // ---- Daily ----
 export interface DailyVisitStats {
@@ -109,6 +105,7 @@ export interface MonthlyReport {
     previousYear: number;
     visitChange: { current: number; previous: number; change: number; changePercent: number };
     incomeChange: { current: number; previous: number; change: number; changePercent: number };
+    clientChange?: { current: number; previous: number; change: number; changePercent: number };
   };
 }
 
@@ -213,14 +210,15 @@ export interface BirthdayReport {
 
 function defaultRange() {
   const now = new Date();
-  const start = new Date(now.getFullYear(), now.getMonth(), 1).toISOString().split('T')[0];
-  const end = now.toISOString().split('T')[0];
+  const ymd = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  const start = ymd(new Date(now.getFullYear(), now.getMonth(), 1));
+  const end = ymd(now);
   return { start, end };
 }
 
 export const reportsApi = {
   getDaily: (date?: string) => {
-    const d = date || new Date().toISOString().split('T')[0];
+    const d = date || defaultRange().end;
     return api.get<ApiResponse<DailyReport>>(`/reports/daily?date=${d}`, true);
   },
 
@@ -270,11 +268,11 @@ export const reportsApi = {
     api.get<ApiResponse<BirthdayReport>>(`/reports/birthdays?days_ahead=${daysAhead}`, true),
 
   exportDaily: (date: string) =>
-    api.post<Blob>(`/reports/daily/export`, { date, format: 'excel', includeDetails: true }, true),
+    api.download(`/reports/daily/export`, 'POST', { date, format: 'excel', includeDetails: true }),
 
   exportMonthly: (month: number, year: number) =>
-    api.post<Blob>(`/reports/monthly/export`, { month, year, format: 'excel' }, true),
+    api.download(`/reports/monthly/export`, 'POST', { month, year, format: 'excel' }),
 
   exportDebt: (startDate: string, endDate: string) =>
-    api.post<Blob>(`/reports/debt/export`, { start_date: startDate, end_date: endDate, format: 'excel' }, true),
+    api.download(`/reports/debt/export`, 'POST', { start_date: startDate, end_date: endDate, format: 'excel' }),
 };

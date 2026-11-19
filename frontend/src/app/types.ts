@@ -46,25 +46,6 @@ export interface BackendUser {
   updated_at: string;
 }
 
-export interface Client {
-  id: string;
-  name: string;
-  phone: string;
-  email: string;
-  birthDate: string;
-  gender: 'male' | 'female';
-  address: string;
-  group: string;
-  source: string;
-  balance: number;
-  totalVisits: number;
-  lastVisit: string;
-  createdAt: string;
-  status: 'active' | 'inactive';
-}
-
-export type VisitStatus = 'scheduled' | 'confirmed' | 'in-progress' | 'completed' | 'cancelled' | 'no-show';
-
 export interface Service {
   id: number;
   name: string;
@@ -75,46 +56,6 @@ export interface Service {
   status: 'ACTIVE' | 'INACTIVE' | 'ARCHIVED';
   department?: { id: number; name: string };
   _count?: { service_users: number; visit_services: number };
-}
-
-export interface VisitService {
-  id: string;
-  name: string;
-  price: number;
-}
-
-export interface Visit {
-  id: string;
-  clientId: string;
-  clientName: string;
-  doctorId: string;
-  doctorName: string;
-  roomId: string;
-  roomName: string;
-  services: VisitService[];
-  date: string;
-  time: string;
-  duration: number;
-  status: VisitStatus;
-  notes: string;
-  totalAmount: number;
-  paidAmount: number;
-  createdAt: string;
-}
-
-export type PaymentType = 'cash' | 'card' | 'transfer';
-
-export interface Payment {
-  id: string;
-  clientId: string;
-  clientName: string;
-  visitId: string;
-  amount: number;
-  type: PaymentType;
-  direction: 'income' | 'outcome';
-  description: string;
-  date: string;
-  createdBy: string;
 }
 
 export interface Room {
@@ -137,12 +78,4 @@ export interface Room {
   _count?: {
     visit_rooms: number;
   };
-}
-
-export interface KpiCard {
-  label: string;
-  value: string | number;
-  change: number;
-  icon: string;
-  color: string;
 }

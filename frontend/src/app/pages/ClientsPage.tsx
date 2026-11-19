@@ -6,7 +6,13 @@ import { PaginationBar } from '../components/ui/PaginationBar';
 import { formatCurrency, formatDate } from '../utils/formatters';
 import { clientsApi, Client, ClientStats } from '../api/clients.service';
 import { sourcesApi, Source } from '../api/sources.service';
+import { saveBlob } from '../api/client';
 import { toast } from 'sonner';
+import { getErrorMessage } from '../utils/errors';
+import { normalizePhone, validatePhone, isPhoneQuery, completePhoneOrNull } from '../utils/phone';
+import { PhoneInput } from '../components/ui/PhoneInput';
+import { ClientDetailDrawer } from '../components/clients/ClientDetailDrawer';
+import { usePermissions } from '../contexts/AuthContext';
 import {
   AlertDialog,
   AlertDialogAction,
@@ -18,12 +24,13 @@ import {
   AlertDialogTitle,
 } from '../components/ui/alert-dialog';
 
-function ClientModal({ client, groups, sources, onClose, onSave }: {
+function ClientModal({ client, groups, sources, onClose, onSave, saving }: {
   client: Partial<Client> | null;
   groups: { id: number; name: string }[];
   sources: Source[];
   onClose: () => void;
   onSave: (dto: any) => void;
+  saving: boolean;
 }) {
   const [form, setForm] = useState({
     full_name: client?.full_name || '',
@@ -42,7 +49,15 @@ function ClientModal({ client, groups, sources, onClose, onSave }: {
       title={client?.id ? 'Mijozni tahrirlash' : 'Yangi mijoz'}
       onClose={onClose}
       size="lg"
-      onSave={() => onSave(form)}
+      forceLight
+      saveLoading={saving}
+      onSave={() => {
+        if (saving) return;
+        if (form.full_name.trim().length < 3) { toast.error("To'liq ism kamida 3 belgi bo'lishi kerak"); return; }
+        const phoneError = validatePhone(form.phone);
+        if (phoneError) { toast.error(phoneError); return; }
+        onSave(form);
+      }}
     >
       <div>
         <label className="text-sm font-medium mb-1 block">To'liq ism *</label>
@@ -51,8 +66,8 @@ function ClientModal({ client, groups, sources, onClose, onSave }: {
       </div>
       <div>
         <label className="text-sm font-medium mb-1 block">Telefon *</label>
-        <input value={form.phone} onChange={e => setForm({ ...form, phone: e.target.value })}
-          className="w-full px-3 py-2 rounded-xl border border-border bg-background text-sm focus:outline-none focus:ring-2 focus:ring-blue-500" placeholder="+998901234567" />
+        <PhoneInput value={form.phone} onChange={v => setForm({ ...form, phone: v })}
+          className="w-full px-3 py-2 rounded-xl border border-border bg-background text-sm focus:outline-none focus:ring-2 focus:ring-blue-500" />
       </div>
       <div className="grid grid-cols-2 gap-3">
         <div>
@@ -120,17 +135,32 @@ export function ClientsPage() {
   const [selected, setSelected] = useState<number[]>([]);
   const [stats, setStats] = useState<ClientStats>({ total: 0, active: 0, inactive: 0, archived: 0, male: 0, female: 0, debt: 0 });
   const fetchAbortRef = useRef<AbortController | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [detailClient, setDetailClient] = useState<Client | null>(null);
+  const { canCreate, canUpdate, canDelete } = usePermissions('client');
 
   const fetchClients = async () => {
     if (fetchAbortRef.current) fetchAbortRef.current.abort();
     fetchAbortRef.current = new AbortController();
     const { signal } = fetchAbortRef.current;
+    // Raqam kiritilsa — telefon bo'yicha (backend faqat to'liq raqamni aniq moslik bilan qidiradi)
+    const term = search.trim();
+    const phoneQuery = isPhoneQuery(term);
+    const phone = phoneQuery ? completePhoneOrNull(term) : null;
+    if (phoneQuery && !phone) {
+      // To'liq bo'lmagan raqam — so'rov yubormasdan kutamiz
+      setClients([]);
+      setPagination(prev => ({ ...prev, total: 0, totalPages: 0 }));
+      setLoading(false);
+      return;
+    }
     try {
       setLoading(true);
       const response = await clientsApi.findMany({
         page: pagination.page,
         limit: pagination.limit,
-        full_name: search || undefined,
+        full_name: !phoneQuery && term ? term : undefined,
+        phone: phone || undefined,
         status: statusFilter !== 'ALL' ? statusFilter : undefined,
         gender: genderFilter !== 'ALL' ? genderFilter : undefined,
         group_id: groupFilter !== 'ALL' ? groupFilter : undefined,
@@ -146,7 +176,7 @@ export function ClientsPage() {
     } catch (error) {
       if (signal.aborted) return;
       console.error("Mijozlarni yuklashda xatolik:", error);
-      toast.error("Mijozlarni yuklashda xatolik yuz berdi");
+      toast.error(getErrorMessage(error, "Mijozlarni yuklashda xatolik yuz berdi"));
     } finally {
       if (!signal.aborted) setLoading(false);
     }
@@ -182,17 +212,30 @@ export function ClientsPage() {
   }, []);
 
   const handleSave = async (form: any) => {
+    if (saving) return;
+    const isEdit = !!editClient?.id;
+    // Bo'sh qiymatlar: yaratishda yubormaymiz (undefined), tahrirlashda null — tozalash uchun
+    const empty = isEdit ? null : undefined;
+    const optStr = (v: string) => (v && v.trim() ? v.trim() : empty);
+    const optId = (v: string | number) => (v !== '' && v !== null && v !== undefined ? Number(v) : empty);
+    const dto = {
+      full_name: form.full_name.trim(),
+      phone: normalizePhone(form.phone),
+      gender: form.gender,
+      status: form.status,
+      date_of_birth: form.date_of_birth ? form.date_of_birth : empty,
+      address: optStr(form.address),
+      description: optStr(form.description),
+      group_id: optId(form.group_id),
+      source_id: optId(form.source_id),
+    };
     try {
-      const dto = {
-        ...form,
-        group_id: form.group_id !== '' ? Number(form.group_id) : undefined,
-        source_id: form.source_id !== '' ? Number(form.source_id) : undefined,
-      };
-      if (editClient?.id) {
-        await clientsApi.update(editClient.id, dto);
+      setSaving(true);
+      if (isEdit) {
+        await clientsApi.update(editClient!.id!, dto);
         toast.success("Mijoz muvaffaqiyatli yangilandi");
       } else {
-        await clientsApi.create(dto);
+        await clientsApi.create(dto as any);
         toast.success("Yangi mijoz muvaffaqiyatli yaratildi");
       }
       setShowModal(false);
@@ -201,16 +244,9 @@ export function ClientsPage() {
       fetchStats();
     } catch (error: any) {
       console.error("Mijozni saqlashda xatolik:", error);
-      const raw = error?.data?.message;
-      if (Array.isArray(raw) && raw.length > 0) {
-        toast.error(raw.join('\n'), { duration: 6000 });
-      } else if (typeof raw === 'string' && raw) {
-        toast.error(raw, { duration: 5000 });
-      } else if (error?.message?.includes('Network Error') || error?.message?.includes('fetch')) {
-        toast.error("Tarmoq xatosi: Serverga ulanib bo'lmadi", { duration: 5000 });
-      } else {
-        toast.error("Mijozni saqlashda xatolik yuz berdi", { duration: 5000 });
-      }
+      toast.error(getErrorMessage(error, "Mijozni saqlashda xatolik yuz berdi"), { duration: 6000 });
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -223,13 +259,7 @@ export function ClientsPage() {
       fetchStats();
     } catch (error: any) {
       console.error("Mijozni o'chirishda xatolik:", error);
-      let message = "Mijozni o'chirishda xatolik yuz berdi";
-      if (error?.data?.message) {
-        message = error.data.message;
-      } else if (error?.message) {
-        message = error.message;
-      }
-      toast.error(message, { duration: 5000 });
+      toast.error(getErrorMessage(error, "Mijozni o'chirishda xatolik yuz berdi"), { duration: 5000 });
     }
   };
 
@@ -242,50 +272,23 @@ export function ClientsPage() {
   const handleExport = async () => {
     try {
       setExporting(true);
-      const token = localStorage.getItem('access_token');
-
-      const params = new URLSearchParams();
-      if (statusFilter !== 'ALL') params.append('status', statusFilter);
-      if (genderFilter !== 'ALL') params.append('gender', genderFilter);
-      if (groupFilter !== 'ALL') params.append('group_id', String(groupFilter));
-      if (search) params.append('full_name', search);
-
-      const queryString = params.toString();
-      const url = `${import.meta.env.VITE_API_BASE_URL || 'http://localhost:3000/api'}/clients/export${queryString ? '?' + queryString : ''}`;
-
-      const response = await fetch(url, {
-        method: 'GET',
-        headers: {
-          'Authorization': `Bearer ${token}`,
-        },
+      const { blob } = await clientsApi.exportExcel({
+        status: statusFilter !== 'ALL' ? statusFilter : undefined,
+        gender: genderFilter !== 'ALL' ? genderFilter : undefined,
+        group_id: groupFilter !== 'ALL' ? groupFilter : undefined,
+        full_name: search && !isPhoneQuery(search) ? search : undefined,
       });
-
-      if (!response.ok) {
-        const errorData = await response.json().catch(() => ({}));
-        throw new Error(errorData.message || 'Eksportda xatolik');
-      }
-
-      const blob = await response.blob();
-      const blobUrl = window.URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = blobUrl;
-      a.download = `mijozlar-${new Date().toISOString().split('T')[0]}.xlsx`;
-      a.click();
-      window.URL.revokeObjectURL(blobUrl);
+      saveBlob(blob, `mijozlar-${new Date().toISOString().split('T')[0]}.xlsx`);
       toast.success('Excel fayli yuklandi');
     } catch (error: any) {
       console.error('Eksportda xatolik:', error);
-      toast.error(error.message || 'Eksportda xatolik yuz berdi');
+      toast.error(getErrorMessage(error, 'Eksportda xatolik yuz berdi'));
     } finally {
       setExporting(false);
     }
   };
 
   const paged = clients;
-
-  if (loading) {
-    return <div className="flex items-center justify-center h-64"><div className="text-muted-foreground">Yuklanmoqda...</div></div>;
-  }
 
   return (
     <div className="space-y-4">
@@ -321,13 +324,15 @@ export function ClientsPage() {
               <option key={g.id} value={g.id}>{g.name}</option>
             ))}
           </select>
-          <button
-            onClick={() => { setEditClient(null); setShowModal(true); }}
-            className="px-4 py-2.5 rounded-xl bg-blue-600 text-white text-sm hover:bg-blue-700 transition-colors flex items-center gap-2 font-medium"
-          >
-            <Plus size={16} />
-            <span className="hidden sm:inline">Yangi mijoz</span>
-          </button>
+          {canCreate && (
+            <button
+              onClick={() => { setEditClient(null); setShowModal(true); }}
+              className="px-4 py-2.5 rounded-xl bg-blue-600 text-white text-sm hover:bg-blue-700 transition-colors flex items-center gap-2 font-medium"
+            >
+              <Plus size={16} />
+              <span className="hidden sm:inline">Yangi mijoz</span>
+            </button>
+          )}
           <button
             onClick={handleExport}
             disabled={exporting}
@@ -377,7 +382,21 @@ export function ClientsPage() {
               </tr>
             </thead>
             <tbody>
-              {paged.map(client => (
+              {loading && (
+                <tr>
+                  <td colSpan={9} className="px-4 py-12 text-center text-muted-foreground">Yuklanmoqda...</td>
+                </tr>
+              )}
+              {!loading && paged.length === 0 && (
+                <tr>
+                  <td colSpan={9} className="px-4 py-12 text-center text-muted-foreground">
+                    {isPhoneQuery(search) && !completePhoneOrNull(search)
+                      ? "Telefon bo'yicha qidirish uchun to'liq raqam kiriting (+998XXXXXXXXX)"
+                      : 'Mijozlar topilmadi'}
+                  </td>
+                </tr>
+              )}
+              {!loading && paged.map(client => (
                 <tr key={client.id} className="border-b border-border last:border-0 hover:bg-muted/20 transition-colors">
                   <td className="px-4 py-3">
                     <input type="checkbox" checked={selected.includes(client.id)}
@@ -418,6 +437,9 @@ export function ClientsPage() {
                     <span className={`font-medium text-sm ${client.balance < 0 ? 'text-red-600' : client.balance > 0 ? 'text-green-600' : 'text-muted-foreground'}`}>
                       {client.balance < 0 ? '-' : ''}{formatCurrency(client.balance)}
                     </span>
+                    {client.balance !== 0 && (
+                      <div className="text-[10px] text-muted-foreground">{client.balance < 0 ? 'qarz' : 'avans'}</div>
+                    )}
                   </td>
                   <td className="px-4 py-3 text-center text-foreground font-medium">{client._count?.visits || 0}</td>
                   <td className="px-4 py-3">
@@ -436,23 +458,31 @@ export function ClientsPage() {
                         <Phone size={15} />
                       </button>
                       */}
-                      <button title="Ko'rish" className="p-1.5 hover:bg-blue-50 dark:hover:bg-blue-900/20 rounded-lg text-blue-600 transition-colors">
+                      <button
+                        title="Ko'rish"
+                        onClick={() => setDetailClient(client)}
+                        className="p-1.5 hover:bg-blue-50 dark:hover:bg-blue-900/20 rounded-lg text-blue-600 transition-colors"
+                      >
                         <Eye size={15} />
                       </button>
-                      <button
-                        title="Tahrirlash"
-                        onClick={() => { setEditClient(client); setShowModal(true); }}
-                        className="p-1.5 hover:bg-muted rounded-lg text-muted-foreground transition-colors"
-                      >
-                        <Edit size={15} />
-                      </button>
-                      <button
-                        title="O'chirish"
-                        onClick={() => setDeleteClientId(client.id)}
-                        className="p-1.5 hover:bg-red-50 dark:hover:bg-red-900/20 rounded-lg text-red-500 transition-colors"
-                      >
-                        <Trash2 size={15} />
-                      </button>
+                      {canUpdate && (
+                        <button
+                          title="Tahrirlash"
+                          onClick={() => { setEditClient(client); setShowModal(true); }}
+                          className="p-1.5 hover:bg-muted rounded-lg text-muted-foreground transition-colors"
+                        >
+                          <Edit size={15} />
+                        </button>
+                      )}
+                      {canDelete && (
+                        <button
+                          title="O'chirish"
+                          onClick={() => setDeleteClientId(client.id)}
+                          className="p-1.5 hover:bg-red-50 dark:hover:bg-red-900/20 rounded-lg text-red-500 transition-colors"
+                        >
+                          <Trash2 size={15} />
+                        </button>
+                      )}
                     </div>
                   </td>
                 </tr>
@@ -482,7 +512,12 @@ export function ClientsPage() {
           sources={sources}
           onClose={() => { setShowModal(false); setEditClient(null); }}
           onSave={handleSave}
+          saving={saving}
         />
+      )}
+
+      {detailClient && (
+        <ClientDetailDrawer client={detailClient} onClose={() => setDetailClient(null)} />
       )}
 
       <AlertDialog open={deleteClientId !== null} onOpenChange={(open) => !open && setDeleteClientId(null)}>

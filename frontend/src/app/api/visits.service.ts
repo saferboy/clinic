@@ -1,4 +1,5 @@
 import { api } from './client';
+import type { ApiResponse } from './client';
 
 export interface Visit {
   id: number;
@@ -134,25 +135,30 @@ export interface VisitsQuery {
   status?: string;
   date_from?: string;
   date_to?: string;
+  /** Mijoz ismi yoki telefoni */
+  search?: string;
   sortBy?: string;
   sortOrder?: 'asc' | 'desc';
 }
 
-export interface ApiResponse<T> {
-  success: boolean;
-  message: string;
-  data: T;
-  pagination?: {
-    page: number;
-    limit: number;
-    total: number;
-    totalPages: number;
-    hasNextPage: boolean;
-    hasPrevPage: boolean;
-  };
-}
+export type { ApiResponse };
 
 export const visitsApi = {
+  /**
+   * Excel eksport (GET /visits/export, filtrlar GET /visits bilan bir xil)
+   */
+  exportExcel: (query?: Omit<VisitsQuery, 'page' | 'limit' | 'sortBy' | 'sortOrder'>) => {
+    const params = new URLSearchParams();
+    if (query?.status) params.set('status', query.status);
+    if (query?.date_from) params.set('date_from', query.date_from);
+    if (query?.date_to) params.set('date_to', query.date_to);
+    if (query?.search) params.set('search', query.search);
+    if (query?.client_id) params.set('client_id', String(query.client_id));
+    if (query?.doctor_id) params.set('doctor_id', String(query.doctor_id));
+    const queryString = params.toString();
+    return api.download(`/visits/export${queryString ? `?${queryString}` : ''}`);
+  },
+
   /**
    * Yangi visit yaratish
    */
@@ -171,6 +177,7 @@ export const visitsApi = {
     if (query?.status) params.set('status', query.status);
     if (query?.date_from) params.set('date_from', query.date_from);
     if (query?.date_to) params.set('date_to', query.date_to);
+    if (query?.search) params.set('search', query.search);
     if (query?.sortBy) params.set('sortBy', query.sortBy);
     if (query?.sortOrder) params.set('sortOrder', query.sortOrder);
 
@@ -201,6 +208,30 @@ export const visitsApi = {
    */
   addService: (id: number, dto: AddVisitServiceDto) =>
     api.post<ApiResponse<VisitService>>(`/visits/${id}/services`, dto, true),
+
+  /**
+   * Visit xizmatini o'chirish (faqat SCHEDULED/IN_PROGRESS)
+   */
+  removeService: (id: number, visitServiceId: number) =>
+    api.delete<ApiResponse<unknown>>(`/visits/${id}/services/${visitServiceId}`, true),
+
+  /**
+   * Visit xizmatini yangilash (miqdor / narx)
+   */
+  updateService: (id: number, visitServiceId: number, dto: { quantity?: number; price?: number }) =>
+    api.patch<ApiResponse<VisitService>>(`/visits/${id}/services/${visitServiceId}`, dto, true),
+
+  /**
+   * Xonani bo'shatish
+   */
+  releaseRoom: (id: number, visitRoomId: number) =>
+    api.patch<ApiResponse<VisitRoom>>(`/visits/${id}/rooms/${visitRoomId}/release`, undefined, true),
+
+  /**
+   * Tavsiyachini olib tashlash
+   */
+  removeReferral: (id: number, visitReferralId: number) =>
+    api.delete<ApiResponse<unknown>>(`/visits/${id}/referrals/${visitReferralId}`, true),
 
   /**
    * Visitga xona ajratish

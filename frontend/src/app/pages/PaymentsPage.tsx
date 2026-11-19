@@ -2,7 +2,7 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import { BaseModal } from '../components/ui/BaseModal';
 import { PaginationBar } from '../components/ui/PaginationBar';
 import { formatCurrency, formatDate, formatTime } from '../utils/formatters';
-import { Plus, ArrowUpRight, ArrowDownRight, TrendingUp, Trash2, Search } from 'lucide-react';
+import { Plus, ArrowUpRight, ArrowDownRight, TrendingUp, Trash2, Search, Download } from 'lucide-react';
 import {
   BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Legend,
 } from 'recharts';
@@ -16,6 +16,21 @@ import {
 } from '../api/payments.service';
 import { clientsApi } from '../api/clients.service';
 import { toast } from 'sonner';
+import { MoneyInput } from '../components/ui/MoneyInput';
+import { saveBlob } from '../api/client';
+import { getErrorMessage } from '../utils/errors';
+import { isPhoneQuery, completePhoneOrNull } from '../utils/phone';
+import { usePermissions } from '../contexts/AuthContext';
+
+/** Lokal sana YYYY-MM-DD */
+const localToday = () => {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+};
+
+/** Tanlangan lokal sanani ISO ga (bugun bo'lsa — hozirgi vaqt, aks holda 12:00 lokal) */
+const localDateToIso = (date: string) =>
+  date === localToday() ? new Date().toISOString() : new Date(`${date}T12:00`).toISOString();
 
 type ActiveTab = 'payments' | 'client-paid' | 'other-paid';
 const LIMIT = 20;
@@ -26,7 +41,8 @@ const LIMIT = 20;
 const getChartData = (payments: BackendPayment[]) => {
   const days: Record<string, { date: string; kirim: number; chiqim: number }> = {};
   payments.forEach(p => {
-    const day = p.payment_date.split('T')[0];
+    const d = new Date(p.payment_date);
+    const day = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
     if (!days[day]) days[day] = { date: day, kirim: 0, chiqim: 0 };
     const amount = parseFloat(p.amount);
     if (p.payment_type === 'INCOME') days[day].kirim += amount;
@@ -49,7 +65,7 @@ function PaymentModal({ onClose, onSave, saving }: {
   onSave: (form: PaymentForm) => Promise<void>;
   saving: boolean;
 }) {
-  const today = new Date().toISOString().split('T')[0];
+  const today = localToday();
   const [form, setForm] = useState<PaymentForm>({
     payment_type: 'INCOME', amount: '', description: '', payment_date: today,
   });
@@ -73,8 +89,8 @@ function PaymentModal({ onClose, onSave, saving }: {
       <div className="grid grid-cols-2 gap-3">
         <div>
           <label className="text-sm font-medium mb-1 block">Summa *</label>
-          <input type="number" value={form.amount} onChange={e => setForm({ ...form, amount: e.target.value })}
-            className="w-full px-3 py-2 rounded-xl border border-border bg-background text-sm focus:outline-none focus:ring-2 focus:ring-blue-500" placeholder="0" min={1} />
+          <MoneyInput value={form.amount} onChange={v => setForm({ ...form, amount: v === '' ? '' : String(v) })}
+            className="w-full px-3 py-2 rounded-xl border border-border bg-background text-sm focus:outline-none focus:ring-2 focus:ring-blue-500" placeholder="0" />
         </div>
         <div>
           <label className="text-sm font-medium mb-1 block">Sana</label>
@@ -106,7 +122,7 @@ function ClientPaidModal({ onClose, onSave, saving }: {
   onSave: (form: ClientPaidForm) => Promise<void>;
   saving: boolean;
 }) {
-  const today = new Date().toISOString().split('T')[0];
+  const today = localToday();
   const [form, setForm] = useState<ClientPaidForm>({
     client_id: null, clientName: '', amount: '', description: '', payment_date: today,
   });
@@ -123,7 +139,16 @@ function ClientPaidModal({ onClose, onSave, saving }: {
     searchRef.current = setTimeout(async () => {
       setSearching(true);
       try {
-        const res = await clientsApi.search({ full_name: val, limit: 5 });
+        const term = val.trim();
+        let query: { phone?: string; full_name?: string; limit: number };
+        if (isPhoneQuery(term)) {
+          const phone = completePhoneOrNull(term);
+          if (!phone) { setClientResults([]); return; }
+          query = { phone, limit: 5 };
+        } else {
+          query = { full_name: term, limit: 5 };
+        }
+        const res = await clientsApi.search(query);
         setClientResults(res.data || []);
       } catch { setClientResults([]); }
       finally { setSearching(false); }
@@ -151,7 +176,7 @@ function ClientPaidModal({ onClose, onSave, saving }: {
         <div className="relative">
           <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" />
           <input value={clientSearch} onChange={e => handleClientSearch(e.target.value)}
-            placeholder="Ism yoki telefon..." className="w-full pl-9 pr-3 py-2 rounded-xl border border-border bg-background text-sm focus:outline-none focus:ring-2 focus:ring-blue-500" />
+            placeholder="Ism yoki to'liq telefon raqami..." className="w-full pl-9 pr-3 py-2 rounded-xl border border-border bg-background text-sm focus:outline-none focus:ring-2 focus:ring-blue-500" />
         </div>
         {(clientResults.length > 0 || searching) && (
           <div className="absolute z-10 left-0 right-0 mt-1 bg-white dark:bg-slate-800 border border-border rounded-xl shadow-lg overflow-hidden">
@@ -173,8 +198,8 @@ function ClientPaidModal({ onClose, onSave, saving }: {
       <div className="grid grid-cols-2 gap-3">
         <div>
           <label className="text-sm font-medium mb-1 block">Summa *</label>
-          <input type="number" value={form.amount} onChange={e => setForm({ ...form, amount: e.target.value })}
-            className="w-full px-3 py-2 rounded-xl border border-border bg-background text-sm focus:outline-none focus:ring-2 focus:ring-blue-500" placeholder="0" min={1} />
+          <MoneyInput value={form.amount} onChange={v => setForm({ ...form, amount: v === '' ? '' : String(v) })}
+            className="w-full px-3 py-2 rounded-xl border border-border bg-background text-sm focus:outline-none focus:ring-2 focus:ring-blue-500" placeholder="0" />
         </div>
         <div>
           <label className="text-sm font-medium mb-1 block">Sana</label>
@@ -207,7 +232,7 @@ function OtherPaidModal({ groups, onClose, onSave, saving }: {
   onSave: (form: OtherPaidForm) => Promise<void>;
   saving: boolean;
 }) {
-  const today = new Date().toISOString().split('T')[0];
+  const today = localToday();
   const [form, setForm] = useState<OtherPaidForm>({
     type: 'OUTCOME', amount: '', group_id: '', description: '', payment_date: today,
   });
@@ -242,8 +267,8 @@ function OtherPaidModal({ groups, onClose, onSave, saving }: {
       <div className="grid grid-cols-2 gap-3">
         <div>
           <label className="text-sm font-medium mb-1 block">Summa *</label>
-          <input type="number" value={form.amount} onChange={e => setForm({ ...form, amount: e.target.value })}
-            className="w-full px-3 py-2 rounded-xl border border-border bg-background text-sm focus:outline-none focus:ring-2 focus:ring-blue-500" placeholder="0" min={1} />
+          <MoneyInput value={form.amount} onChange={v => setForm({ ...form, amount: v === '' ? '' : String(v) })}
+            className="w-full px-3 py-2 rounded-xl border border-border bg-background text-sm focus:outline-none focus:ring-2 focus:ring-blue-500" placeholder="0" />
         </div>
         <div>
           <label className="text-sm font-medium mb-1 block">Sana</label>
@@ -306,12 +331,38 @@ export function PaymentsPage() {
   const [deleteTarget, setDeleteTarget] = useState<{ tab: ActiveTab; id: number } | null>(null);
   const [deleting, setDeleting] = useState(false);
 
-  // Summary
-  const refreshSummary = () => {
-    paymentsApi.getSummary().then(res => { if (res.success) setSummary(res.data); }).catch(() => {});
-  };
+  const { canCreate, canDelete } = usePermissions('payment');
+  const [exporting, setExporting] = useState(false);
 
-  useEffect(() => { refreshSummary(); }, []);
+  // Summary — faol tabdagi sana filtrlari bilan
+  const summaryFrom = activeTab === 'payments' ? pDateFrom : activeTab === 'client-paid' ? cpDateFrom : opDateFrom;
+  const summaryTo = activeTab === 'payments' ? pDateTo : activeTab === 'client-paid' ? cpDateTo : opDateTo;
+  const summaryReqId = useRef(0);
+  const refreshSummary = useCallback(() => {
+    const reqId = ++summaryReqId.current;
+    paymentsApi.getSummary(summaryFrom || undefined, summaryTo || undefined)
+      .then(res => { if (reqId === summaryReqId.current && res.success) setSummary(res.data); })
+      .catch(() => {});
+  }, [summaryFrom, summaryTo]);
+
+  useEffect(() => { refreshSummary(); }, [refreshSummary]);
+
+  const handleExport = async () => {
+    try {
+      setExporting(true);
+      const { blob, filename } = await paymentsApi.exportExcel({
+        payment_type: pTypeFilter || undefined,
+        date_from: pDateFrom || undefined,
+        date_to: pDateTo || undefined,
+      });
+      saveBlob(blob, filename || `tolovlar-${localToday()}.xlsx`);
+      toast.success('Excel fayli yuklandi');
+    } catch (err) {
+      toast.error(getErrorMessage(err, 'Eksportda xatolik yuz berdi'));
+    } finally {
+      setExporting(false);
+    }
+  };
 
   // Load groups (once)
   useEffect(() => {
@@ -340,7 +391,7 @@ export function PaymentsPage() {
       }
     } catch (err: any) {
       if (signal.aborted) return;
-      toast.error(err?.message || 'Xatolik');
+      toast.error(getErrorMessage(err));
     } finally {
       if (!signal.aborted) setPLoading(false);
     }
@@ -372,7 +423,7 @@ export function PaymentsPage() {
       }
     } catch (err: any) {
       if (signal.aborted) return;
-      toast.error(err?.message || 'Xatolik');
+      toast.error(getErrorMessage(err));
     } finally {
       if (!signal.aborted) setCpLoading(false);
     }
@@ -405,7 +456,7 @@ export function PaymentsPage() {
       }
     } catch (err: any) {
       if (signal.aborted) return;
-      toast.error(err?.message || 'Xatolik');
+      toast.error(getErrorMessage(err));
     } finally {
       if (!signal.aborted) setOpLoading(false);
     }
@@ -418,13 +469,14 @@ export function PaymentsPage() {
 
   // ---- Save handlers ----
   const handlePaymentSave = async (form: PaymentForm) => {
+    if (saving) return;
     setSaving(true);
     try {
       await paymentsApi.createPayment({
         payment_type: form.payment_type,
         amount: Number(form.amount),
         description: form.description || undefined,
-        payment_date: form.payment_date ? new Date(form.payment_date).toISOString() : undefined,
+        payment_date: form.payment_date ? localDateToIso(form.payment_date) : undefined,
       });
       toast.success("To'lov qo'shildi");
       setShowModal(false);
@@ -432,21 +484,21 @@ export function PaymentsPage() {
       loadPayments();
       refreshSummary();
     } catch (err: any) {
-      toast.error(err?.message || "Saqlashda xato");
+      toast.error(getErrorMessage(err, "Saqlashda xato"));
     } finally {
       setSaving(false);
     }
   };
 
   const handleClientPaidSave = async (form: ClientPaidForm) => {
-    if (!form.client_id) return;
+    if (!form.client_id || saving) return;
     setSaving(true);
     try {
       await paymentsApi.createClientPaid({
         client_id: form.client_id,
         amount: Number(form.amount),
         description: form.description || undefined,
-        payment_date: form.payment_date ? new Date(form.payment_date).toISOString() : undefined,
+        payment_date: form.payment_date ? localDateToIso(form.payment_date) : undefined,
       });
       toast.success("Mijoz to'lovi qo'shildi");
       setShowModal(false);
@@ -454,13 +506,14 @@ export function PaymentsPage() {
       loadClientPaid();
       refreshSummary();
     } catch (err: any) {
-      toast.error(err?.message || "Saqlashda xato");
+      toast.error(getErrorMessage(err, "Saqlashda xato"));
     } finally {
       setSaving(false);
     }
   };
 
   const handleOtherPaidSave = async (form: OtherPaidForm) => {
+    if (saving) return;
     setSaving(true);
     try {
       await paymentsApi.createOtherPaid({
@@ -468,7 +521,7 @@ export function PaymentsPage() {
         amount: Number(form.amount),
         group_id: form.group_id ? Number(form.group_id) : undefined,
         description: form.description || undefined,
-        payment_date: form.payment_date ? new Date(form.payment_date).toISOString() : undefined,
+        payment_date: form.payment_date ? localDateToIso(form.payment_date) : undefined,
       });
       toast.success("To'lov qo'shildi");
       setShowModal(false);
@@ -476,7 +529,7 @@ export function PaymentsPage() {
       loadOtherPaid();
       refreshSummary();
     } catch (err: any) {
-      toast.error(err?.message || "Saqlashda xato");
+      toast.error(getErrorMessage(err, "Saqlashda xato"));
     } finally {
       setSaving(false);
     }
@@ -499,7 +552,7 @@ export function PaymentsPage() {
       toast.success("O'chirildi");
       refreshSummary();
     } catch (err: any) {
-      toast.error(err?.message || "O'chirishda xato");
+      toast.error(getErrorMessage(err, "O'chirishda xato"));
     } finally {
       setDeleting(false);
       setDeleteTarget(null);
@@ -598,11 +651,22 @@ export function PaymentsPage() {
               </button>
             ))}
           </div>
-          <button onClick={() => setShowModal(true)}
-            className="flex items-center gap-1.5 px-3 py-1.5 bg-blue-600 text-white rounded-lg text-sm hover:bg-blue-700 transition-colors font-medium">
-            <Plus size={14} />
-            Yangi
-          </button>
+          <div className="flex items-center gap-2">
+            {activeTab === 'payments' && (
+              <button onClick={handleExport} disabled={exporting}
+                className="flex items-center gap-1.5 px-3 py-1.5 bg-green-600 text-white rounded-lg text-sm hover:bg-green-700 transition-colors font-medium disabled:opacity-50">
+                <Download size={14} />
+                Excel
+              </button>
+            )}
+            {canCreate && (
+              <button onClick={() => setShowModal(true)}
+                className="flex items-center gap-1.5 px-3 py-1.5 bg-blue-600 text-white rounded-lg text-sm hover:bg-blue-700 transition-colors font-medium">
+                <Plus size={14} />
+                Yangi
+              </button>
+            )}
+          </div>
         </div>
 
         {/* Payments Tab */}
@@ -666,10 +730,10 @@ export function PaymentsPage() {
                       </td>
                       <td className="px-4 py-3 text-muted-foreground text-xs">{p.register_user?.full_name || '—'}</td>
                       <td className="px-4 py-3">
-                        <button onClick={() => setDeleteTarget({ tab: 'payments', id: p.id })}
+                        {canDelete && <button onClick={() => setDeleteTarget({ tab: 'payments', id: p.id })}
                           className="p-1.5 hover:bg-red-50 hover:text-red-600 rounded-lg text-muted-foreground transition-colors">
                           <Trash2 size={14} />
-                        </button>
+                        </button>}
                       </td>
                     </tr>
                   ))}
@@ -728,10 +792,10 @@ export function PaymentsPage() {
                       <td className="px-4 py-3 text-muted-foreground text-xs max-w-[200px] truncate">{p.description || '—'}</td>
                       <td className="px-4 py-3 font-semibold text-green-600">+{formatCurrency(parseFloat(p.amount))}</td>
                       <td className="px-4 py-3">
-                        <button onClick={() => setDeleteTarget({ tab: 'client-paid', id: p.id })}
+                        {canDelete && <button onClick={() => setDeleteTarget({ tab: 'client-paid', id: p.id })}
                           className="p-1.5 hover:bg-red-50 hover:text-red-600 rounded-lg text-muted-foreground transition-colors">
                           <Trash2 size={14} />
-                        </button>
+                        </button>}
                       </td>
                     </tr>
                   ))}
@@ -806,10 +870,10 @@ export function PaymentsPage() {
                         </span>
                       </td>
                       <td className="px-4 py-3">
-                        <button onClick={() => setDeleteTarget({ tab: 'other-paid', id: p.id })}
+                        {canDelete && <button onClick={() => setDeleteTarget({ tab: 'other-paid', id: p.id })}
                           className="p-1.5 hover:bg-red-50 hover:text-red-600 rounded-lg text-muted-foreground transition-colors">
                           <Trash2 size={14} />
-                        </button>
+                        </button>}
                       </td>
                     </tr>
                   ))}

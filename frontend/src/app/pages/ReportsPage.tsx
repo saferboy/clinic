@@ -14,6 +14,8 @@ import type {
   DebtReport, ReferralReport, BirthdayReport, DoctorRanking,
 } from '../api/reports.service';
 import { toast } from 'sonner';
+import { saveBlob } from '../api/client';
+import { getErrorMessage } from '../utils/errors';
 
 type ReportTab =
   | 'daily' | 'monthly' | 'finance' | 'doctor'
@@ -91,8 +93,10 @@ export function ReportsPage() {
   const [loading, setLoading] = useState(false);
 
   // Date state
-  const today = new Date().toISOString().split('T')[0];
-  const firstOfMonth = new Date(new Date().getFullYear(), new Date().getMonth(), 1).toISOString().split('T')[0];
+  const [exporting, setExporting] = useState(false);
+  const toLocalYmd = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  const today = toLocalYmd(new Date());
+  const firstOfMonth = toLocalYmd(new Date(new Date().getFullYear(), new Date().getMonth(), 1));
   const [dailyDate, setDailyDate] = useState(today);
   const [startDate, setStartDate] = useState(firstOfMonth);
   const [endDate, setEndDate] = useState(today);
@@ -823,15 +827,32 @@ export function ReportsPage() {
           {(tab === 'daily' || tab === 'monthly' || tab === 'debt') && (
             <button
               onClick={async () => {
+                if (exporting) return;
                 try {
-                  if (tab === 'daily') await reportsApi.exportDaily(dailyDate);
-                  else if (tab === 'monthly') await reportsApi.exportMonthly(monthlyMonth, monthlyYear);
-                  else if (tab === 'debt') await reportsApi.exportDebt(startDate, endDate);
+                  setExporting(true);
+                  let result: { blob: Blob; filename: string | null };
+                  let fallback: string;
+                  if (tab === 'daily') {
+                    result = await reportsApi.exportDaily(dailyDate);
+                    fallback = `kunlik-hisobot-${dailyDate}.xlsx`;
+                  } else if (tab === 'monthly') {
+                    result = await reportsApi.exportMonthly(monthlyMonth, monthlyYear);
+                    fallback = `oylik-hisobot-${monthlyYear}-${String(monthlyMonth).padStart(2, '0')}.xlsx`;
+                  } else {
+                    result = await reportsApi.exportDebt(startDate, endDate);
+                    fallback = `qarzdorlar-${startDate}_${endDate}.xlsx`;
+                  }
+                  saveBlob(result.blob, result.filename || fallback);
                   toast.success('Excel yuklab olindi');
-                } catch { toast.error('Export xatoligi'); }
+                } catch (err) {
+                  toast.error(getErrorMessage(err, 'Export xatoligi'));
+                } finally {
+                  setExporting(false);
+                }
               }}
-              className="flex items-center gap-1.5 px-3 py-2 border border-border rounded-xl hover:bg-muted transition-colors text-xs text-muted-foreground">
-              <Download size={14} /> Excel
+              disabled={exporting}
+              className="flex items-center gap-1.5 px-3 py-2 border border-border rounded-xl hover:bg-muted transition-colors text-xs text-muted-foreground disabled:opacity-50">
+              <Download size={14} /> {exporting ? 'Yuklanmoqda...' : 'Excel'}
             </button>
           )}
         </div>

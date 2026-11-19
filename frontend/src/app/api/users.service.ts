@@ -122,6 +122,14 @@ export const usersService = {
   /**
    * Rollar bo'yicha foydalanuvchilar statistikasi (filterga bog'liq emas)
    */
+  /**
+   * Excel eksport (GET /users/export: search, role_id, status)
+   */
+  exportExcel(params?: URLSearchParams) {
+    const qs = params?.toString();
+    return api.download(`/users/export${qs ? `?${qs}` : ''}`);
+  },
+
   async getStats(): Promise<UsersStats> {
     const response = await api.get<any>('/users/stats', true);
     return response?.data ?? response;

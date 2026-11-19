@@ -19,21 +19,27 @@ export function LoginPage() {
   });
 
   const [loginInput, setLoginInput] = useState(savedData.loginInput || '');
-  const [password, setPassword] = useState(savedData.password || '');
+  // Parol xavfsizlik uchun localStorage ga saqlanmaydi
+  const [password, setPassword] = useState('');
   const [showPass, setShowPass] = useState(false);
   const [remember, setRemember] = useState(false);
   const [hasError, setHasError] = useState(false);
-  const { login, isLoading } = useAuth();
+  const { login } = useAuth();
+  // Lokal flag: global isLoading ishlatilsa GuestGuard LoginPage ni unmount qilib, formani tozalab yuboradi
+  const [submitting, setSubmitting] = useState(false);
 
   // Inputlar o'zgarganda localStorage ga saqlash
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify({ loginInput, password }));
-  }, [loginInput, password]);
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ loginInput }));
+  }, [loginInput]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
     setHasError(false);
+    setSubmitting(true);
     const success = await login(loginInput, password);
+    setSubmitting(false);
     if (success) {
       // Muvaffaqiyatli bo'lsa, saqlangan ma'lumotni tozalash
       localStorage.removeItem(STORAGE_KEY);
@@ -162,10 +168,10 @@ export function LoginPage() {
 
             <button
               type="submit"
-              disabled={isLoading}
+              disabled={submitting}
               className="w-full py-3 bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-medium transition-all flex items-center justify-center gap-2 disabled:opacity-60 disabled:cursor-not-allowed shadow-lg shadow-blue-600/25"
             >
-              {isLoading ? (
+              {submitting ? (
                 <>
                   <Loader2 size={18} className="animate-spin" />
                   <span>Kirish...</span>

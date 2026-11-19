@@ -4,6 +4,8 @@ import { BaseModal } from '../components/ui/BaseModal';
 import { PaginationBar } from '../components/ui/PaginationBar';
 import { sourcesApi, Source } from '../api/sources.service';
 import { toast } from 'sonner';
+import { getErrorMessage } from '../utils/errors';
+import { usePermissions } from '../contexts/AuthContext';
 import {
   AlertDialog,
   AlertDialogAction,
@@ -125,13 +127,7 @@ export function SourcesPage() {
       setEditSource(null);
       fetchSources();
     } catch (error: unknown) {
-      const err = error as { data?: { message?: string }; message?: string };
-      const message = err?.data?.message || err?.message || "Manbani saqlashda xatolik yuz berdi";
-      if (message.includes('allaqachon') || message.includes('unique')) {
-        toast.error("Bu nomli manba allaqachon mavjud", { duration: 5000 });
-      } else {
-        toast.error(message, { duration: 5000 });
-      }
+      toast.error(getErrorMessage(error, "Manbani saqlashda xatolik yuz berdi"), { duration: 5000 });
     }
   };
 
@@ -142,11 +138,11 @@ export function SourcesPage() {
       setDeleteId(null);
       fetchSources();
     } catch (error: unknown) {
-      const err = error as { data?: { message?: string }; message?: string };
-      toast.error(err?.data?.message || err?.message || "Manbani o'chirishda xatolik yuz berdi", { duration: 5000 });
+      toast.error(getErrorMessage(error, "Manbani o'chirishda xatolik yuz berdi"), { duration: 5000 });
     }
   };
 
+  const { canCreate, canUpdate, canDelete } = usePermissions('source');
   const activeCount = sources.filter(s => s.status === 'ACTIVE').length;
   const inactiveCount = sources.filter(s => s.status === 'INACTIVE').length;
 
@@ -165,13 +161,13 @@ export function SourcesPage() {
         <h3 className="font-semibold text-xl text-foreground">
           Manbalar ({sources.length} ta)
         </h3>
-        <button
+        {canCreate && <button
           onClick={() => { setEditSource(null); setShowModal(true); }}
           className="px-5 py-3 rounded-xl bg-blue-600 text-white text-base hover:bg-blue-700 transition-colors flex items-center gap-2 font-medium"
         >
           <Plus size={18} />
           Yangi manba
-        </button>
+        </button>}
       </div>
 
       {/* Search */}
@@ -259,18 +255,18 @@ export function SourcesPage() {
                 </td>
                 <td className="px-6 py-4 text-right">
                   <div className="flex justify-end gap-2">
-                    <button
+                    {canUpdate && <button
                       onClick={() => { setEditSource(src); setShowModal(true); }}
                       className="p-2 hover:bg-muted rounded-lg text-muted-foreground transition-colors"
                     >
                       <Edit size={18} />
-                    </button>
-                    <button
+                    </button>}
+                    {canDelete && <button
                       onClick={() => setDeleteId(src.id)}
                       className="p-2 hover:bg-red-50 rounded-lg text-red-600 transition-colors"
                     >
                       <Trash2 size={18} />
-                    </button>
+                    </button>}
                   </div>
                 </td>
               </tr>

@@ -18,6 +18,7 @@ const pageTitles: Record<string, { title: string; subtitle?: string }> = {
   '/settings': { title: 'Sozlamalar', subtitle: 'Tizim sozlamalari' },
   '/users': { title: 'Foydalanuvchilar', subtitle: 'Xodimlar va ruxsatlar' },
   '/user-roles': { title: 'Rollar', subtitle: 'Foydalanuvchi rollari va ruxsatlar' },
+  '/audit-logs': { title: 'Audit jurnali', subtitle: 'Tizimdagi muhim amallar tarixi' },
 };
 
 export function DashboardLayout() {

@@ -11,6 +11,31 @@ import type {
 const STORAGE_KEY = 'clinic_auth';
 
 /**
+ * Backend user (snake_case) → frontend AuthUser (camelCase)
+ */
+export function mapBackendUser(user: {
+  id: number;
+  login: string;
+  full_name: string | null;
+  email: string | null;
+  phone: string | null;
+  role?: { id: number; name: string; permissions: Record<string, any> } | null;
+}): AuthUser {
+  return {
+    id: user.id,
+    fullName: user.full_name,
+    login: user.login,
+    email: user.email,
+    phone: user.phone,
+    role: user.role || {
+      id: 0,
+      name: 'unknown',
+      permissions: {},
+    },
+  };
+}
+
+/**
  * Auth service - Backend JWT auth bilan ishlash
  */
 export const authService = {
@@ -24,14 +49,7 @@ export const authService = {
       const { user, accessToken, refreshToken } = response.data;
       
       // Frontend format ga o'girish
-      const authUser: AuthUser = {
-        id: user.id,
-        fullName: user.full_name,
-        login: user.login,
-        email: user.email,
-        phone: user.phone,
-        role: user.role,
-      };
+      const authUser: AuthUser = mapBackendUser(user);
       
       // Tokenlarni saqlash
       localStorage.setItem('access_token', accessToken);
@@ -114,18 +132,7 @@ export const authService = {
     if (response.success && response.data) {
       const user = response.data;
       
-      const authUser: AuthUser = {
-        id: user.id,
-        fullName: user.full_name,
-        login: user.login,
-        email: user.email,
-        phone: user.phone,
-        role: user.role || {
-          id: 0,
-          name: 'unknown',
-          permissions: {},
-        },
-      };
+      const authUser: AuthUser = mapBackendUser(user);
       
       return authUser;
     }
@@ -172,16 +179,34 @@ export const authService = {
    * Change password
    */
   async changePassword(oldPassword: string, newPassword: string) {
-    return api.post('/auth/change-password', {
+    const response = await api.post<{
+      success: boolean;
+      message: string;
+      data?: { accessToken: string; refreshToken: string };
+    }>('/auth/change-password', {
       old_password: oldPassword,
       new_password: newPassword,
     }, true);
+    // Parol o'zgarganda backend eski tokenlarni bekor qiladi va yangilarini qaytaradi
+    if (response?.data?.accessToken && response.data.refreshToken) {
+      localStorage.setItem('access_token', response.data.accessToken);
+      localStorage.setItem('refresh_token', response.data.refreshToken);
+    }
+    return response;
   },
 
   /**
    * Update profile - Profil ma'lumotlarini yangilash
    */
   async updateProfile(data: { full_name?: string; email?: string; phone?: string }) {
-    return api.put<BackendUserResponse>('/auth/profile', data, true);
+    const response = await api.put<BackendUserResponse>('/auth/profile', data, true);
+    if (response?.success && response.data) {
+      const stored = this.getStoredAuth();
+      if (stored) {
+        stored.user = mapBackendUser(response.data);
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(stored));
+      }
+    }
+    return response;
   },
 };

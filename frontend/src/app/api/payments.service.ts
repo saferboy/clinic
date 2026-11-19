@@ -1,10 +1,6 @@
 import { api } from './client';
+import type { ApiResponse } from './client';
 
-interface ApiResponse<T> {
-  success: boolean;
-  data: T;
-  message?: string;
-}
 
 export type BackendPaymentType = 'INCOME' | 'OUTCOME';
 
@@ -84,6 +80,21 @@ export const paymentsApi = {
       true,
     );
   },
+
+  /** Excel eksport (GET /payments/export) */
+  exportExcel: (params?: { payment_type?: string; client_id?: number; date_from?: string; date_to?: string }) => {
+    const q = new URLSearchParams();
+    if (params?.payment_type) q.set('payment_type', params.payment_type);
+    if (params?.client_id) q.set('client_id', String(params.client_id));
+    if (params?.date_from) q.set('date_from', params.date_from);
+    if (params?.date_to) q.set('date_to', params.date_to);
+    const qs = q.toString();
+    return api.download(`/payments/export${qs ? `?${qs}` : ''}`);
+  },
+
+  /** Mijoz avansini tashrif qarziga yo'naltirish */
+  applyAdvance: (body: { client_id: number; visit_id: number; amount?: number }) =>
+    api.post<ApiResponse<unknown>>('/client-paid/apply-advance', body, true),
 
   getSummary: (date_from?: string, date_to?: string) => {
     const q = new URLSearchParams();

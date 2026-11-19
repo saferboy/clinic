@@ -2,10 +2,10 @@ import { NavLink, useNavigate, useLocation } from 'react-router';
 import {
   LayoutDashboard, Users, Calendar, CreditCard, BarChart3,
   Settings, UserCog, LogOut, Building2, Stethoscope, ChevronLeft, ChevronRight,
-  BedDouble, Wrench, X, UsersRound, Shield, ChevronDown, Share2, Award
+  BedDouble, Wrench, X, UsersRound, Shield, ChevronDown, Share2, Award, ScrollText
 } from 'lucide-react';
-import { useAuth, hasAccess } from '../../contexts/AuthContext';
-import { getStatusLabel } from '../../mockData';
+import { useAuth, canAccessPage } from '../../contexts/AuthContext';
+import { getStatusLabel } from '../../utils/labels';
 import { useState } from 'react';
 
 interface NavItem {
@@ -57,7 +57,7 @@ export function Sidebar({ collapsed, onToggle, mobileOpen, onMobileClose }: Side
   const navigate = useNavigate();
   const location = useLocation();
 
-  const isUsersActive = location.pathname === '/users' || location.pathname === '/user-roles';
+  const isUsersActive = location.pathname === '/users' || location.pathname === '/user-roles' || location.pathname === '/audit-logs';
   const [usersOpen, setUsersOpen] = useState(isUsersActive);
 
   const handleLogout = () => {
@@ -66,11 +66,12 @@ export function Sidebar({ collapsed, onToggle, mobileOpen, onMobileClose }: Side
   };
 
   const filteredNav = navItems.filter(item =>
-    currentUser ? hasAccess(currentUser.role?.name, item.page) : false
+    canAccessPage(currentUser, item.page)
   );
 
-  const canSeeUsers = currentUser ? hasAccess(currentUser.role?.name, 'users') : false;
-  const canSeeRoles = currentUser ? hasAccess(currentUser.role?.name, 'user-roles') : false;
+  const canSeeUsers = canAccessPage(currentUser, 'users');
+  const canSeeRoles = canAccessPage(currentUser, 'user-roles');
+  const canSeeAudit = canAccessPage(currentUser, 'audit-logs');
 
   const SidebarContent = () => (
     <div className="flex flex-col h-full">
@@ -109,7 +110,7 @@ export function Sidebar({ collapsed, onToggle, mobileOpen, onMobileClose }: Side
         ))}
 
         {/* Foydalanuvchilar guruhi */}
-        {(canSeeUsers || canSeeRoles) && (
+        {(canSeeUsers || canSeeRoles || canSeeAudit) && (
           <div className="mx-2 mb-0.5">
             <button
               onClick={() => !collapsed && setUsersOpen(o => !o)}
@@ -165,6 +166,22 @@ export function Sidebar({ collapsed, onToggle, mobileOpen, onMobileClose }: Side
                   >
                     <Shield size={16} />
                     <span>Rollar</span>
+                  </NavLink>
+                )}
+                {canSeeAudit && (
+                  <NavLink
+                    to="/audit-logs"
+                    onClick={onMobileClose}
+                    className={({ isActive }) =>
+                      `flex items-center gap-2 px-3 py-2 rounded-lg transition-all text-sm ${
+                        isActive
+                          ? 'bg-blue-600 text-white shadow-lg shadow-blue-600/20'
+                          : 'text-slate-400 hover:bg-slate-700/50 hover:text-white'
+                      }`
+                    }
+                  >
+                    <ScrollText size={16} />
+                    <span>Audit jurnali</span>
                   </NavLink>
                 )}
               </div>

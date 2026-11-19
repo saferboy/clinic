@@ -1,14 +1,31 @@
-import { useState, useEffect, useCallback } from 'react';
-import { Plus, Search, Calendar, List, Edit, Eye, Clock, Loader2, ChevronLeft, ChevronRight, CreditCard, CheckCircle, AlertCircle, Stethoscope, Home, DollarSign, X, Award, Phone } from 'lucide-react';
+import { useState, useEffect, useCallback, useRef } from 'react';
+import { Plus, Search, Calendar, List, Edit, Eye, Clock, Loader2, ChevronLeft, ChevronRight, CreditCard, CheckCircle, AlertCircle, Stethoscope, Home, DollarSign, X, Award, Phone, Trash2, Download } from 'lucide-react';
 import { PaginationBar } from '../components/ui/PaginationBar';
 import { BaseModal } from '../components/ui/BaseModal';
-import { formatCurrency, formatDate, formatTime, formatDateTime, formatNumber, formatMonthYear } from '../utils/formatters';
+import { MoneyInput } from '../components/ui/MoneyInput';
+import { formatCurrency, formatDate, formatTime, formatDateTime, formatNumber } from '../utils/formatters';
 import { toast } from 'sonner';
 import { visitsApi, Visit, CreateVisitDto, UpdateVisitStatusDto } from '../api/visits.service';
 import { clientsApi, Client } from '../api/clients.service';
 import { roomsApi } from '../api/rooms.service';
-import { usersService, FrontendUser } from '../api/users.service';
-import { api } from '../api/client';
+import { paymentsApi } from '../api/payments.service';
+import { usersService } from '../api/users.service';
+import type { FrontendUser } from '../api/users.types';
+import { api, saveBlob } from '../api/client';
+import { useDebounce } from '../hooks/useDebounce';
+import { getErrorMessage } from '../utils/errors';
+import { isPhoneQuery, completePhoneOrNull } from '../utils/phone';
+import { usePermissions } from '../contexts/AuthContext';
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '../components/ui/alert-dialog';
 
 export interface Service {
   id: number;
@@ -51,27 +68,68 @@ const getStatusLabel = (status: string) => {
   return labels[status] || status;
 };
 
-function VisitModal({ visit, clients, onClose, onSave, isLoading }: {
+/**
+ * Backend bilan bir xil ruxsat etilgan holat o'tishlari:
+ * SCHEDULED → IN_PROGRESS | COMPLETED | CANCELLED | NO_SHOW
+ * IN_PROGRESS → COMPLETED | CANCELLED
+ * COMPLETED → DONE (faqat qarz ≤ 0 bo'lsa)
+ * DONE / CANCELLED / NO_SHOW — yakuniy
+ */
+const STATUS_TRANSITIONS: Record<string, string[]> = {
+  SCHEDULED: ['IN_PROGRESS', 'COMPLETED', 'CANCELLED', 'NO_SHOW'],
+  IN_PROGRESS: ['COMPLETED', 'CANCELLED'],
+  COMPLETED: ['DONE'],
+  DONE: [],
+  CANCELLED: [],
+  NO_SHOW: [],
+};
+
+const getNextStatuses = (visit: Pick<Visit, 'status' | 'debt_amount'>): string[] =>
+  (STATUS_TRANSITIONS[visit.status] ?? []).filter(s => s !== 'DONE' || Number(visit.debt_amount ?? 0) <= 0);
+
+/** Lokal sana YYYY-MM-DD (toISOString UTC ga o'tkazib yuboradi) */
+const toLocalDateStr = (d: Date) => {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+};
+
+/** Haftaning dushanbasi (lokal, 00:00) */
+const startOfWeek = (d: Date) => {
+  const res = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  const diff = (res.getDay() + 6) % 7; // Du=0 ... Ya=6
+  res.setDate(res.getDate() - diff);
+  return res;
+};
+
+function VisitModal({ visit, onClose, onSave, isLoading }: {
   visit: Partial<Visit> | null;
-  clients: Client[];
   onClose: () => void;
   onSave: (v: CreateVisitDto, status?: string) => void;
   isLoading: boolean;
 }) {
+  const isEdit = !!visit?.id;
+  const initialDate = visit?.visit_date ? new Date(visit.visit_date) : null;
   const [form, setForm] = useState({
     client_id: visit?.client?.id || 0,
     doctor_id: visit?.doctor?.id || undefined as number | undefined,
     room_id: undefined as number | undefined,
     service_ids: [] as number[],
-    visit_date: visit?.visit_date?.split('T')[0] || new Date().toISOString().split('T')[0],
-    visit_time: visit?.visit_date ? visit.visit_date.split('T')[1]?.slice(0, 5) : '',
+    // Lokal vaqt bo'yicha o'qish (UTC emas)
+    visit_date: initialDate ? toLocalDateStr(initialDate) : toLocalDateStr(new Date()),
+    visit_time: initialDate
+      ? `${String(initialDate.getHours()).padStart(2, '0')}:${String(initialDate.getMinutes()).padStart(2, '0')}`
+      : '',
     description: visit?.description || '',
-    status: visit?.status || 'SCHEDULED' as const,
+    status: (visit?.status || 'SCHEDULED') as string,
   });
   const [services, setServices] = useState<Service[]>([]);
   const [rooms, setRooms] = useState<Room[]>([]);
   const [doctors, setDoctors] = useState<FrontendUser[]>([]);
-  const [search, setSearch] = useState('');
+  const [selectedClient, setSelectedClient] = useState<{ id: number; full_name: string } | null>(
+    visit?.client ? { id: visit.client.id, full_name: visit.client.full_name } : null
+  );
 
   useEffect(() => {
     const fetchData = async () => {
@@ -87,8 +145,8 @@ function VisitModal({ visit, clients, onClose, onSave, isLoading }: {
 
       try {
         const roomsRes = await roomsApi.findAvailable(undefined, 50);
-        const roomsData = roomsRes?.data || roomsRes?.data?.data || [];
-        setRooms(Array.isArray(roomsData) ? roomsData : []);
+        const roomsData = roomsRes?.data;
+        setRooms(Array.isArray(roomsData) ? (roomsData as Room[]) : []);
       } catch (err) {
         console.error('Rooms error:', err);
         setRooms([]);
@@ -108,31 +166,37 @@ function VisitModal({ visit, clients, onClose, onSave, isLoading }: {
   const [showClientSearch, setShowClientSearch] = useState(false);
   const [clientSearch, setClientSearch] = useState('');
   const [filteredClients, setFilteredClients] = useState<Client[]>([]);
+  const debouncedClientSearch = useDebounce(clientSearch, 300);
 
   useEffect(() => {
-    if (clientSearch.length >= 2) {
-      const localFiltered = clients.filter(c => 
-        c.full_name?.toLowerCase().includes(clientSearch.toLowerCase())
-      );
-      clientsApi.search({ full_name: clientSearch, limit: 10 }).then(res => {
-        console.log('Search API response:', res);
-        const apiClients = res.data?.data || res.data || [];
-        console.log('API clients:', apiClients);
-        const merged = [...localFiltered, ...apiClients.filter((c: Client) => !localFiltered.some(l => l.id === c.id))];
-        console.log('Merged clients:', merged);
-        setFilteredClients(merged);
-        setShowClientSearch(true);
-      }).catch(err => {
-        console.error('Search error:', err);
-        setFilteredClients(localFiltered);
-        setShowClientSearch(true);
-      });
-    } else {
+    const q = debouncedClientSearch.trim();
+    if (q.length < 2) {
       setFilteredClients([]);
+      return;
     }
-  }, [clientSearch, clients]);
-
-  const selectedClient = clients.find(c => c.id === form.client_id);
+    let cancelled = false;
+    // Backend /clients/search telefonni to'liq raqam sifatida normalizatsiya qiladi
+    let query: { phone?: string; full_name?: string; limit: number };
+    if (isPhoneQuery(q)) {
+      const phone = completePhoneOrNull(q);
+      if (!phone) { setFilteredClients([]); return; }
+      query = { phone, limit: 10 };
+    } else {
+      query = { full_name: q, limit: 10 };
+    }
+    clientsApi.search(query)
+      .then(res => {
+        if (cancelled) return;
+        setFilteredClients(Array.isArray(res.data) ? res.data : []);
+        setShowClientSearch(true);
+      })
+      .catch(err => {
+        if (cancelled) return;
+        console.error('Search error:', err);
+        setFilteredClients([]);
+      });
+    return () => { cancelled = true; };
+  }, [debouncedClientSearch]);
 
   return (
     <BaseModal
@@ -149,9 +213,9 @@ function VisitModal({ visit, clients, onClose, onSave, isLoading }: {
             type="button"
             onClick={() => {
               if (!form.doctor_id) { toast.error('Iltimos, shifokor tanlang'); return; }
-              const dateTime = form.visit_time
-                ? `${form.visit_date}T${form.visit_time}:00.000Z`
-                : form.visit_date;
+              if (!form.visit_date) { toast.error('Sanani kiriting'); return; }
+              // Lokal vaqtni to'g'ri UTC ga o'tkazish (10:00 Toshkent → 05:00Z)
+              const dateTime = new Date(`${form.visit_date}T${form.visit_time || '00:00'}`).toISOString();
               onSave({
                 client_id: form.client_id,
                 doctor_id: form.doctor_id,
@@ -160,7 +224,7 @@ function VisitModal({ visit, clients, onClose, onSave, isLoading }: {
                 visit_date: dateTime,
                 description: form.description || undefined,
                 status: form.status as 'SCHEDULED' | 'IN_PROGRESS',
-              }, visit?.id ? 'update' : 'create');
+              }, isEdit ? 'update' : 'create');
             }}
             disabled={!form.client_id || !form.doctor_id || isLoading}
             className="flex-1 py-2.5 bg-blue-600 text-white rounded-xl text-sm hover:bg-blue-700 transition-colors font-medium disabled:opacity-50 flex items-center justify-center gap-2"
@@ -180,13 +244,13 @@ function VisitModal({ visit, clients, onClose, onSave, isLoading }: {
                   value={selectedClient?.full_name ?? clientSearch}
                   onChange={e => {
                     setClientSearch(e.target.value);
+                    setSelectedClient(null);
                     setForm({ ...form, client_id: 0 });
                   }}
                   onFocus={() => clientSearch.length >= 2 && setShowClientSearch(true)}
-                  onKeyDown={(e) => {
-                    }}
-                  className="w-full px-3 py-2 rounded-xl border border-border bg-background text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
-                  placeholder="Bemor ismini yozing..."
+                  disabled={isEdit}
+                  className="w-full px-3 py-2 rounded-xl border border-border bg-background text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-60"
+                  placeholder="Bemor ismi yoki to'liq telefon raqami..."
                 />
                 {showClientSearch && filteredClients.length > 0 && (
                   <div className="absolute z-10 w-full mt-1 bg-popover border border-border rounded-xl shadow-lg max-h-48 overflow-y-auto">
@@ -196,6 +260,7 @@ function VisitModal({ visit, clients, onClose, onSave, isLoading }: {
                         type="button"
                         onClick={() => {
                           setForm({ ...form, client_id: client.id });
+                          setSelectedClient({ id: client.id, full_name: client.full_name });
                           setClientSearch(client.full_name ?? '');
                           setShowClientSearch(false);
                         }}
@@ -231,19 +296,23 @@ function VisitModal({ visit, clients, onClose, onSave, isLoading }: {
                 />
               </div>
             </div>
+            {/* Tahrirlashda faqat shifokor, sana va izoh o'zgaradi (PATCH /visits/:id).
+                Holat — jadvaldagi/tafsilotlardagi holat tugmalari orqali. */}
+            {!isEdit && (
             <div>
               <label htmlFor="status-select" className="text-sm font-medium mb-1 block">Holat</label>
               <select
                 id="status-select"
                 value={form.status}
-                onChange={e => setForm({ ...form, status: e.target.value as any })}
+                onChange={e => setForm({ ...form, status: e.target.value })}
                 className="w-full px-3 py-2 rounded-xl border border-border bg-background text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
               >
-                {statusOptions.map(s => (
+                {(['SCHEDULED', 'IN_PROGRESS'] as const).map(s => (
                   <option key={s} value={s}>{getStatusLabel(s)}</option>
                 ))}
               </select>
             </div>
+            )}
             <div>
               <label htmlFor="doctor-select" className="text-sm font-medium mb-1 block">Shifokor</label>
               <select
@@ -258,6 +327,7 @@ function VisitModal({ visit, clients, onClose, onSave, isLoading }: {
                 ))}
               </select>
             </div>
+            {!isEdit && (<>
             <div>
               <label htmlFor="room-select" className="text-sm font-medium mb-1 block">Xona</label>
               <select
@@ -290,6 +360,7 @@ function VisitModal({ visit, clients, onClose, onSave, isLoading }: {
                 ))}
               </select>
             </div>
+            </>)}
             <div>
               <label htmlFor="description-textarea" className="text-sm font-medium mb-1 block">Izoh</label>
               <textarea
@@ -305,53 +376,6 @@ function VisitModal({ visit, clients, onClose, onSave, isLoading }: {
   );
 }
 
-function ClientSearchModal({ onClose, onSelect, isLoading }: {
-  onClose: () => void;
-  onSelect: (client: Client) => void;
-  isLoading: boolean;
-}) {
-  const [search, setSearch] = useState('');
-  const [clients, setClients] = useState<Client[]>([]);
-
-  useEffect(() => {
-    if (search.length >= 2) {
-      clientsApi.search({ full_name: search, limit: 20 }).then(res => {
-        setClients(res.data);
-      }).catch(() => setClients([]));
-    }
-  }, [search]);
-
-  return (
-    <BaseModal title="Bemor tanlash" onClose={onClose} size="md">
-      <input
-        type="text"
-        value={search}
-        onChange={e => setSearch(e.target.value)}
-        placeholder="Bemor ismini yozing..."
-        className="w-full px-3 py-2 rounded-xl border border-border bg-background text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
-        autoFocus
-      />
-      <div className="max-h-64 overflow-y-auto -mx-2">
-        {clients.map(client => (
-          <button
-            key={client.id}
-            type="button"
-            onClick={() => onSelect(client)}
-            disabled={isLoading}
-            className="w-full px-3 py-2 text-left hover:bg-muted rounded-lg mb-1 disabled:opacity-50"
-          >
-            <div className="font-medium">{client.full_name ?? '—'}</div>
-            <div className="text-xs text-muted-foreground">{client.phone ?? '—'}</div>
-          </button>
-        ))}
-        {clients.length === 0 && search.length >= 2 && (
-          <div className="text-center py-8 text-muted-foreground text-sm">Bemor topilmadi</div>
-        )}
-      </div>
-    </BaseModal>
-  );
-}
-
 // ─── To'lov modal ────────────────────────────────────────────────────────────
 function PayInModal({
   visit,
@@ -362,14 +386,16 @@ function PayInModal({
   onClose: () => void;
   onPaid: () => void;
 }) {
-  const debt = Number(visit.debt_amount ?? 0);
-  const [amount, setAmount] = useState(String(debt));
+  // Bekor qilingan / kelinmagan visit qarz hisoblanmaydi (backend balansga ham qo'shmaydi)
+  const debt = ['CANCELLED', 'NO_SHOW'].includes(visit.status) ? 0 : Number(visit.debt_amount ?? 0);
+  const [amount, setAmount] = useState<number | ''>(Math.max(0, Math.round(debt)));
   const [description, setDescription] = useState('');
   const [saving, setSaving] = useState(false);
 
   const handlePay = async () => {
+    if (saving) return;
     const amt = Number(amount);
-    if (!amt || amt <= 0) { toast.error('Summa kiritilmadi'); return; }
+    if (!amt || amt <= 0 || !Number.isInteger(amt)) { toast.error('Summa butun son bo\'lishi kerak'); return; }
     if (amt > debt) { toast.error(`Summa qarzdan oshmasligi kerak: ${formatCurrency(debt)}`); return; }
     try {
       setSaving(true);
@@ -377,7 +403,34 @@ function PayInModal({
       toast.success(`${formatCurrency(amt)} qabul qilindi`);
       onPaid();
     } catch (err: any) {
-      toast.error(err?.message || 'Xatolik yuz berdi');
+      toast.error(getErrorMessage(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  // Mijoz avansi (balance > 0) bo'lsa — avansdan to'lash
+  const [advance, setAdvance] = useState(0);
+  useEffect(() => {
+    if (!visit.client?.id) return;
+    let cancelled = false;
+    clientsApi.getBalance(visit.client.id)
+      .then(res => { if (!cancelled) setAdvance(Math.max(0, Number(res.data?.balance ?? 0))); })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [visit.client?.id]);
+
+  const handleApplyAdvance = async () => {
+    if (saving || !visit.client?.id) return;
+    const amt = Math.min(advance, debt, Number(amount) || debt);
+    if (amt <= 0) return;
+    try {
+      setSaving(true);
+      await paymentsApi.applyAdvance({ client_id: visit.client.id, visit_id: visit.id, amount: Math.round(amt) });
+      toast.success(`Avansdan ${formatCurrency(amt)} yo'naltirildi`);
+      onPaid();
+    } catch (err) {
+      toast.error(getErrorMessage(err));
     } finally {
       setSaving(false);
     }
@@ -418,11 +471,11 @@ function PayInModal({
       </div>
       <div>
         <label className="text-sm font-medium mb-1 block">Summa (so'm) *</label>
-        <input type="number" value={amount} onChange={e => setAmount(e.target.value)} max={debt} min={1}
+        <MoneyInput value={amount} onChange={setAmount}
           className="w-full px-3 py-2 rounded-xl border border-border bg-background text-sm focus:outline-none focus:ring-2 focus:ring-blue-500" placeholder="0" autoFocus />
         <div className="flex gap-2 mt-2">
           {[0.5, 1].map(ratio => (
-            <button key={ratio} type="button" onClick={() => setAmount(String(Math.round(debt * ratio)))}
+            <button key={ratio} type="button" onClick={() => setAmount(Math.round(debt * ratio))}
               className="px-2.5 py-1 text-xs border border-border rounded-lg hover:bg-muted transition-colors">
               {ratio === 1 ? "To'liq" : '50%'}
             </button>
@@ -434,6 +487,15 @@ function PayInModal({
         <input type="text" value={description} onChange={e => setDescription(e.target.value)}
           className="w-full px-3 py-2 rounded-xl border border-border bg-background text-sm focus:outline-none focus:ring-2 focus:ring-blue-500" placeholder="Naqd / Karta / O'tkazma..." />
       </div>
+      {advance > 0 && debt > 0 && (
+        <div className="flex items-center justify-between gap-2 px-3 py-2.5 bg-blue-50 dark:bg-blue-900/20 border border-blue-200 dark:border-blue-800 rounded-xl text-xs">
+          <span>Mijoz avansi: <strong>{formatCurrency(advance)}</strong></span>
+          <button type="button" onClick={handleApplyAdvance} disabled={saving}
+            className="px-3 py-1.5 bg-blue-600 text-white rounded-lg font-medium hover:bg-blue-700 disabled:opacity-50">
+            Avansdan to'lash ({formatCurrency(Math.min(advance, debt, Number(amount) || debt))})
+          </button>
+        </div>
+      )}
     </BaseModal>
   );
 }
@@ -452,14 +514,17 @@ function VisitDetailPanel({
   const [loading, setLoading] = useState(true);
   const [showPayModal, setShowPayModal] = useState(false);
   const [statusLoading, setStatusLoading] = useState(false);
+  const [confirmCancel, setConfirmCancel] = useState(false);
+  const { canUpdate } = usePermissions('visit');
+  const { canCreate: canCreatePayment } = usePermissions('payment');
 
   const load = useCallback(async () => {
     try {
       setLoading(true);
       const res = await visitsApi.findOne(visitId);
       if (res.success) setVisit(res.data);
-    } catch {
-      toast.error('Tashrif ma\'lumotlarini yuklab bo\'lmadi');
+    } catch (err) {
+      toast.error(getErrorMessage(err, 'Tashrif ma\'lumotlarini yuklab bo\'lmadi'));
     } finally {
       setLoading(false);
     }
@@ -471,12 +536,12 @@ function VisitDetailPanel({
     if (!visit) return;
     try {
       setStatusLoading(true);
-      await visitsApi.updateStatus(visit.id, { status: newStatus as any });
+      await visitsApi.updateStatus(visit.id, { status: newStatus as UpdateVisitStatusDto['status'] });
       toast.success(`Holat: ${getStatusLabel(newStatus)}`);
       await load();
       onUpdated();
     } catch (err: any) {
-      toast.error(err?.message || 'Xatolik');
+      toast.error(getErrorMessage(err));
     } finally {
       setStatusLoading(false);
     }
@@ -491,25 +556,37 @@ function VisitDetailPanel({
       await load();
       onUpdated();
     } catch (err: any) {
-      toast.error(err?.message || 'Xatolik');
+      toast.error(getErrorMessage(err));
     } finally {
       setStatusLoading(false);
     }
   };
 
-  const debt = visit ? Number(visit.debt_amount ?? 0) : 0;
+  const handleRemoveService = async (visitServiceId: number) => {
+    if (!visit) return;
+    try {
+      setStatusLoading(true);
+      await visitsApi.removeService(visit.id, visitServiceId);
+      toast.success('Xizmat olib tashlandi');
+      await load();
+      onUpdated();
+    } catch (err: any) {
+      toast.error(getErrorMessage(err));
+    } finally {
+      setStatusLoading(false);
+    }
+  };
+
+  const debt = visit && !['CANCELLED', 'NO_SHOW'].includes(visit.status) ? Number(visit.debt_amount ?? 0) : 0;
   const paid = visit ? Number(visit.paid_amount ?? 0) : 0;
   const total = visit ? Number(visit.total_amount ?? 0) : 0;
   const paidPct = total > 0 ? Math.min(100, Math.round((paid / total) * 100)) : 0;
 
-  const nextStatuses: Record<string, string[]> = {
-    SCHEDULED: ['IN_PROGRESS', 'CANCELLED', 'NO_SHOW'],
-    IN_PROGRESS: ['CANCELLED'],
-    COMPLETED: [],
-    DONE: [],
-    CANCELLED: [],
-    NO_SHOW: [],
-  };
+  // IN_PROGRESS → COMPLETED "Yakunlash" tugmasi (PUT /complete) orqali
+  const nextStatuses = visit
+    ? getNextStatuses(visit).filter(s => !(visit.status === 'IN_PROGRESS' && s === 'COMPLETED'))
+    : [];
+  const canEditServices = !!visit && canUpdate && ['SCHEDULED', 'IN_PROGRESS'].includes(visit.status);
 
   return (
     <>
@@ -575,7 +652,7 @@ function VisitDetailPanel({
               </div>
 
               {/* Holat o'zgartirish */}
-              {(nextStatuses[visit.status]?.length > 0 || visit.status === 'IN_PROGRESS') && (
+              {canUpdate && (nextStatuses.length > 0 || visit.status === 'IN_PROGRESS') && (
                 <div className="space-y-2">
                   <p className="text-xs font-medium text-muted-foreground">Holat o'zgartirish</p>
                   <div className="flex flex-wrap gap-2">
@@ -589,10 +666,10 @@ function VisitDetailPanel({
                         Yakunlash
                       </button>
                     )}
-                    {nextStatuses[visit.status]?.map(s => (
+                    {nextStatuses.map(s => (
                       <button
                         key={s}
-                        onClick={() => handleStatusChange(s)}
+                        onClick={() => s === 'CANCELLED' ? setConfirmCancel(true) : handleStatusChange(s)}
                         disabled={statusLoading}
                         className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors disabled:opacity-50 ${getStatusColor(s)}`}
                       >
@@ -611,7 +688,20 @@ function VisitDetailPanel({
                     {visit.visit_services!.map(s => (
                       <div key={s.id} className="flex items-center justify-between py-1.5 px-3 bg-muted/30 rounded-lg text-xs">
                         <span className="font-medium">{s.service?.name ?? '—'}</span>
-                        <span className="text-muted-foreground">{Number(s.quantity) > 1 && `${s.quantity}x `}{formatCurrency(Number(s.total))}</span>
+                        <span className="flex items-center gap-2">
+                          <span className="text-muted-foreground">{Number(s.quantity) > 1 && `${s.quantity}x `}{formatCurrency(Number(s.total))}</span>
+                          {canEditServices && (
+                            <button
+                              type="button"
+                              title="Xizmatni olib tashlash"
+                              onClick={() => handleRemoveService(s.id)}
+                              disabled={statusLoading}
+                              className="p-1 rounded hover:bg-red-50 dark:hover:bg-red-900/20 text-red-500 disabled:opacity-50"
+                            >
+                              <Trash2 size={12} />
+                            </button>
+                          )}
+                        </span>
                       </div>
                     ))}
                   </div>
@@ -725,7 +815,7 @@ function VisitDetailPanel({
         </div>
 
         {/* Footer — to'lov tugmasi */}
-        {visit && debt > 0 && ['COMPLETED', 'IN_PROGRESS', 'DONE'].includes(visit.status) && (
+        {visit && debt > 0 && canCreatePayment && ['COMPLETED', 'IN_PROGRESS', 'DONE'].includes(visit.status) && (
           <div className="shrink-0 p-4 border-t border-border">
             <button
               onClick={() => setShowPayModal(true)}
@@ -750,17 +840,48 @@ function VisitDetailPanel({
           }}
         />
       )}
+
+      <CancelVisitDialog
+        open={confirmCancel}
+        onOpenChange={setConfirmCancel}
+        onConfirm={() => { setConfirmCancel(false); handleStatusChange('CANCELLED'); }}
+      />
     </>
+  );
+}
+
+function CancelVisitDialog({ open, onOpenChange, onConfirm }: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onConfirm: () => void;
+}) {
+  return (
+    <AlertDialog open={open} onOpenChange={onOpenChange}>
+      <AlertDialogContent className="z-[70]">
+        <AlertDialogHeader>
+          <AlertDialogTitle>Tashrifni bekor qilish</AlertDialogTitle>
+          <AlertDialogDescription>
+            Rostdan ham bu tashrifni bekor qilmoqchimisiz? Bekor qilingan tashrif holatini qayta o'zgartirib bo'lmaydi.
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel>Yo'q</AlertDialogCancel>
+          <AlertDialogAction onClick={onConfirm} className="bg-red-600 hover:bg-red-700">
+            Bekor qilish
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
   );
 }
 
 export function VisitsPage() {
   const [visits, setVisits] = useState<Visit[]>([]);
-  const [clients, setClients] = useState<Client[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<'list' | 'calendar'>('list');
-  const [search, setSearch] = useState('');
+  const [searchInput, setSearchInput] = useState('');
+  const search = useDebounce(searchInput.trim(), 400);
   const [statusFilter, setStatusFilter] = useState('all');
   const [page, setPage] = useState(1);
   const [totalPages, setTotalPages] = useState(1);
@@ -769,55 +890,97 @@ export function VisitsPage() {
   const [editVisit, setEditVisit] = useState<Partial<Visit> | null>(null);
   const [actionLoading, setActionLoading] = useState(false);
   const [detailVisitId, setDetailVisitId] = useState<number | null>(null);
+  const [pendingCancelId, setPendingCancelId] = useState<number | null>(null);
+  const { canCreate, canUpdate } = usePermissions('visit');
+
+  // Kalendar (hafta) holati
+  const [weekStart, setWeekStart] = useState<Date>(() => startOfWeek(new Date()));
+  const [weekVisits, setWeekVisits] = useState<Visit[]>([]);
+  const [weekLoading, setWeekLoading] = useState(false);
+  const listRequestId = useRef(0);
+  const weekRequestId = useRef(0);
 
   const fetchVisits = useCallback(async () => {
+    const requestId = ++listRequestId.current;
     try {
       setLoading(true);
       setError(null);
       const res = await visitsApi.findMany({
         page,
         limit: 20,
-        date_from: statusFilter !== 'all' ? undefined : undefined,
         status: statusFilter !== 'all' ? statusFilter : undefined,
+        search: search || undefined,
       });
+      if (requestId !== listRequestId.current) return;
       if (res && res.success !== false && Array.isArray(res.data)) {
         setVisits(res.data);
         if (res.pagination) {
           setTotalPages(res.pagination.totalPages);
           setTotal(res.pagination.total);
         }
-      } else if (Array.isArray(res)) {
-        setVisits(res);
       } else {
         setError((res as any)?.message || 'Xatolik yuz berdi');
         setVisits([]);
       }
     } catch (err: any) {
-      setError(err.message || 'Xatolik yuz berdi');
+      if (requestId !== listRequestId.current) return;
+      setError(getErrorMessage(err));
       setVisits([]);
     } finally {
-      setLoading(false);
+      if (requestId === listRequestId.current) setLoading(false);
     }
-  }, [page, statusFilter]);
+  }, [page, statusFilter, search]);
 
-  const fetchClients = useCallback(async () => {
+  const fetchWeekVisits = useCallback(async () => {
+    const requestId = ++weekRequestId.current;
+    const weekEnd = new Date(weekStart);
+    weekEnd.setDate(weekEnd.getDate() + 6);
     try {
-      const res = await clientsApi.findMany({ limit: 100 });
-      setClients(res.data?.data || []);
+      setWeekLoading(true);
+      // Backend YYYY-MM-DD ni Asia/Tashkent lokal kun sifatida talqin qiladi
+      const res = await visitsApi.findMany({
+        page: 1,
+        limit: 100,
+        date_from: toLocalDateStr(weekStart),
+        date_to: toLocalDateStr(weekEnd),
+        status: statusFilter !== 'all' ? statusFilter : undefined,
+        search: search || undefined,
+        sortBy: 'visit_date',
+        sortOrder: 'asc',
+      });
+      if (requestId !== weekRequestId.current) return;
+      setWeekVisits(Array.isArray(res?.data) ? res.data : []);
     } catch (err) {
-      console.error('Failed to fetch clients:', err);
+      if (requestId !== weekRequestId.current) return;
+      toast.error(getErrorMessage(err, 'Haftalik tashriflarni yuklab bo\'lmadi'));
+      setWeekVisits([]);
+    } finally {
+      if (requestId === weekRequestId.current) setWeekLoading(false);
     }
-  }, []);
+  }, [weekStart, statusFilter, search]);
+
+  // Qidiruv o'zgarganda birinchi sahifaga qaytish
+  useEffect(() => { setPage(1); }, [search]);
 
   useEffect(() => {
-    fetchVisits();
-    fetchClients();
-  }, [fetchVisits, fetchClients]);
+    if (viewMode === 'list') fetchVisits();
+  }, [fetchVisits, viewMode]);
 
-const handleSave = async (dto: CreateVisitDto, action?: string) => {
+  useEffect(() => {
+    if (viewMode === 'calendar') fetchWeekVisits();
+  }, [fetchWeekVisits, viewMode]);
+
+  const refresh = () => {
+    if (viewMode === 'calendar') fetchWeekVisits();
+    else fetchVisits();
+  };
+
+  const handleSave = async (dto: CreateVisitDto, action?: string) => {
+    if (actionLoading) return;
     try {
       setActionLoading(true);
       if (editVisit?.id && action === 'update') {
+        // Backend PATCH /visits/:id faqat shu maydonlarni qabul qiladi
         await visitsApi.update(editVisit.id, {
           doctor_id: dto.doctor_id,
           visit_date: dto.visit_date,
@@ -830,9 +993,9 @@ const handleSave = async (dto: CreateVisitDto, action?: string) => {
       }
       setShowModal(false);
       setEditVisit(null);
-      fetchVisits();
+      refresh();
     } catch (err: any) {
-      toast.error(err.message || 'Xatolik yuz berdi');
+      toast.error(getErrorMessage(err));
     } finally {
       setActionLoading(false);
     }
@@ -841,29 +1004,64 @@ const handleSave = async (dto: CreateVisitDto, action?: string) => {
   const handleStatusChange = async (visitId: number, newStatus: string) => {
     try {
       setActionLoading(true);
-      const dto: UpdateVisitStatusDto = { status: newStatus as any };
+      const dto: UpdateVisitStatusDto = { status: newStatus as UpdateVisitStatusDto['status'] };
       await visitsApi.updateStatus(visitId, dto);
       toast.success(`Tashrif holati "${getStatusLabel(newStatus)}" ga o'zgartirildi`);
-      fetchVisits();
+      refresh();
     } catch (err: any) {
-      toast.error(err.message || 'Xatolik yuz berdi');
+      toast.error(getErrorMessage(err));
     } finally {
       setActionLoading(false);
     }
   };
 
-  const filtered = visits.filter(v => {
-    const clientMatch = !search || 
-      v.client?.full_name?.toLowerCase()?.includes(search.toLowerCase());
-    const doctorMatch = !search || 
-      v.doctor?.full_name?.toLowerCase()?.includes(search.toLowerCase());
-    return clientMatch || doctorMatch;
-  });
+  const [exporting, setExporting] = useState(false);
+  const handleExport = async () => {
+    try {
+      setExporting(true);
+      const weekEnd = new Date(weekStart);
+      weekEnd.setDate(weekEnd.getDate() + 6);
+      const { blob, filename } = await visitsApi.exportExcel({
+        status: statusFilter !== 'all' ? statusFilter : undefined,
+        search: search || undefined,
+        // Kalendar ko'rinishida — joriy hafta
+        date_from: viewMode === 'calendar' ? toLocalDateStr(weekStart) : undefined,
+        date_to: viewMode === 'calendar' ? toLocalDateStr(weekEnd) : undefined,
+      });
+      saveBlob(blob, filename || `tashriflar-${toLocalDateStr(new Date())}.xlsx`);
+      toast.success('Excel fayli yuklandi');
+    } catch (err) {
+      toast.error(getErrorMessage(err, 'Eksportda xatolik yuz berdi'));
+    } finally {
+      setExporting(false);
+    }
+  };
 
-  const statusCounts = statusOptions.reduce((acc, s) => {
-    acc[s] = visits.filter(v => v.status === s).length;
-    return acc;
-  }, {} as Record<string, number>);
+  const onInlineStatusSelect = (visit: Visit, newStatus: string) => {
+    if (newStatus === visit.status) return;
+    if (newStatus === 'CANCELLED') {
+      setPendingCancelId(visit.id);
+      return;
+    }
+    handleStatusChange(visit.id, newStatus);
+  };
+
+  // Kalendar kunlari (Dushanbadan boshlab, lokal sana)
+  const todayStr = toLocalDateStr(new Date());
+  const weekDays = Array.from({ length: 7 }, (_, i) => {
+    const d = new Date(weekStart);
+    d.setDate(d.getDate() + i);
+    return d;
+  });
+  const weekEndDate = weekDays[6];
+  const weekLabel = `${weekStart.toLocaleDateString('uz-UZ', { day: '2-digit', month: '2-digit' })} — ${weekEndDate.toLocaleDateString('uz-UZ', { day: '2-digit', month: '2-digit', year: 'numeric' })}`;
+  const shiftWeek = (delta: number) => {
+    setWeekStart(prev => {
+      const d = new Date(prev);
+      d.setDate(d.getDate() + delta * 7);
+      return d;
+    });
+  };
 
   return (
     <div className="space-y-4">
@@ -871,9 +1069,9 @@ const handleSave = async (dto: CreateVisitDto, action?: string) => {
         <div className="flex-1 relative">
           <Search size={16} className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" />
           <input
-            value={search}
-            onChange={e => setSearch(e.target.value)}
-            placeholder="Bemor yoki shifokor bo'yicha qidirish..."
+            value={searchInput}
+            onChange={e => setSearchInput(e.target.value)}
+            placeholder="Bemor ismi yoki telefoni bo'yicha qidirish..."
             className="w-full pl-9 pr-4 py-2.5 rounded-xl border border-border bg-white dark:bg-slate-800 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
           />
         </div>
@@ -882,6 +1080,7 @@ const handleSave = async (dto: CreateVisitDto, action?: string) => {
             <button
               type="button"
               onClick={() => setViewMode('list')}
+              title="Ro'yxat"
               className={`px-3 py-2 flex items-center gap-1.5 text-sm transition-colors ${viewMode === 'list' ? 'bg-blue-600 text-white' : 'text-muted-foreground hover:bg-muted'}`}
             >
               <List size={16} />
@@ -889,6 +1088,7 @@ const handleSave = async (dto: CreateVisitDto, action?: string) => {
             <button
               type="button"
               onClick={() => setViewMode('calendar')}
+              title="Haftalik kalendar"
               className={`px-3 py-2 flex items-center gap-1.5 text-sm transition-colors ${viewMode === 'calendar' ? 'bg-blue-600 text-white' : 'text-muted-foreground hover:bg-muted'}`}
             >
               <Calendar size={16} />
@@ -906,49 +1106,74 @@ const handleSave = async (dto: CreateVisitDto, action?: string) => {
           </select>
           <button
             type="button"
-            onClick={() => { setEditVisit(null); setShowModal(true); }}
-            className="px-4 py-2.5 rounded-xl bg-blue-600 text-white text-sm hover:bg-blue-700 transition-colors flex items-center gap-2 font-medium"
+            onClick={handleExport}
+            disabled={exporting}
+            className="px-4 py-2.5 rounded-xl bg-green-600 text-white text-sm hover:bg-green-700 transition-colors flex items-center gap-2 font-medium disabled:opacity-50"
           >
-            <Plus size={16} />
-            <span className="hidden sm:inline">Yangi tashrif</span>
+            <Download size={16} />
+            <span className="hidden sm:inline">Excel</span>
           </button>
+          {canCreate && (
+            <button
+              type="button"
+              onClick={() => { setEditVisit(null); setShowModal(true); }}
+              className="px-4 py-2.5 rounded-xl bg-blue-600 text-white text-sm hover:bg-blue-700 transition-colors flex items-center gap-2 font-medium"
+            >
+              <Plus size={16} />
+              <span className="hidden sm:inline">Yangi tashrif</span>
+            </button>
+          )}
         </div>
       </div>
 
-      <div className="flex flex-wrap gap-2">
+      {/* Holat bo'yicha tezkor filtr (sonlar faqat backend jami bo'yicha ko'rsatiladi) */}
+      <div className="flex flex-wrap items-center gap-2">
         {statusOptions.map(s => (
           <button
             key={s}
             type="button"
-            onClick={() => setStatusFilter(statusFilter === s ? 'all' : s)}
+            onClick={() => { setStatusFilter(statusFilter === s ? 'all' : s); setPage(1); }}
             className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs transition-colors border ${
               statusFilter === s ? 'border-transparent ' + getStatusColor(s) : 'border-border bg-white dark:bg-slate-800 text-muted-foreground hover:bg-muted'
             }`}
           >
-            <span className="font-medium">{statusCounts[s]}</span>
             <span>{getStatusLabel(s)}</span>
+            {statusFilter === s && viewMode === 'list' && <span className="font-medium">({total})</span>}
           </button>
         ))}
+        {viewMode === 'list' && (
+          <span className="text-xs text-muted-foreground ml-auto">Jami: {total} ta</span>
+        )}
       </div>
 
       {viewMode === 'calendar' ? (
         <div className="bg-white dark:bg-slate-800 rounded-2xl border border-border shadow-sm p-4">
           <div className="flex items-center justify-between mb-4">
-            <h3 className="font-semibold">{formatMonthYear(new Date().toISOString())}</h3>
+            <div className="flex items-center gap-2">
+              <h3 className="font-semibold">{weekLabel}</h3>
+              {weekLoading && <Loader2 size={14} className="animate-spin text-muted-foreground" />}
+            </div>
             <div className="flex gap-2">
               <button
                 type="button"
-                onClick={() => setPage(p => Math.max(1, p - 1))}
+                onClick={() => shiftWeek(-1)}
                 className="p-1.5 hover:bg-muted rounded-lg transition-colors"
-                disabled={page === 1}
+                title="Oldingi hafta"
               >
                 <ChevronLeft size={18} />
               </button>
               <button
                 type="button"
-                onClick={() => setPage(p => Math.min(totalPages, p + 1))}
+                onClick={() => setWeekStart(startOfWeek(new Date()))}
+                className="px-2.5 py-1 text-xs border border-border hover:bg-muted rounded-lg transition-colors"
+              >
+                Bugun
+              </button>
+              <button
+                type="button"
+                onClick={() => shiftWeek(1)}
                 className="p-1.5 hover:bg-muted rounded-lg transition-colors"
-                disabled={page >= totalPages}
+                title="Keyingi hafta"
               >
                 <ChevronRight size={18} />
               </button>
@@ -960,44 +1185,43 @@ const handleSave = async (dto: CreateVisitDto, action?: string) => {
             ))}
           </div>
           <div className="grid grid-cols-7 gap-2">
-            {Array.from({ length: 7 }, (_, i) => {
-              const date = new Date();
-              date.setDate(date.getDate() - date.getDay() + i);
-              const dateStr = date.toISOString().split('T')[0];
-              const dayVisits = visits.filter(v => v.visit_date?.startsWith(dateStr));
+            {weekDays.map(date => {
+              const dateStr = toLocalDateStr(date);
+              const dayVisits = weekVisits.filter(v => v.visit_date && toLocalDateStr(new Date(v.visit_date)) === dateStr);
+              const isToday = dateStr === todayStr;
               return (
                 <div
-                  key={i}
+                  key={dateStr}
                   className={`border border-border rounded-xl p-2 min-h-[80px] ${
-                    dateStr === new Date().toISOString().split('T')[0]
-                      ? 'bg-blue-50 dark:bg-blue-900/20 border-blue-300'
-                      : 'bg-white dark:bg-slate-800'
+                    isToday ? 'bg-blue-50 dark:bg-blue-900/20 border-blue-300' : 'bg-white dark:bg-slate-800'
                   }`}
                 >
-                  <div className={`text-xs font-semibold mb-1 ${
-                    dateStr === new Date().toISOString().split('T')[0]
-                      ? 'text-blue-600'
-                      : 'text-muted-foreground'
-                  }`}>
+                  <div className={`text-xs font-semibold mb-1 ${isToday ? 'text-blue-600' : 'text-muted-foreground'}`}>
                     {date.getDate()}
                   </div>
                   <div className="space-y-0.5">
-                    {dayVisits.slice(0, 2).map(v => (
-                      <div
+                    {dayVisits.slice(0, 3).map(v => (
+                      <button
+                        type="button"
                         key={v.id}
-                        className={`text-xs px-1 py-0.5 rounded ${getStatusColor(v.status)} truncate`}
+                        onClick={() => setDetailVisitId(v.id)}
+                        title={`${formatTime(v.visit_date)} · ${v.client?.full_name ?? ''}`}
+                        className={`block w-full text-left text-xs px-1 py-0.5 rounded ${getStatusColor(v.status)} truncate`}
                       >
-                        {v.client?.full_name?.split(' ')[0]}
-                      </div>
+                        {formatTime(v.visit_date)} {v.client?.full_name?.split(' ')[0]}
+                      </button>
                     ))}
-                    {dayVisits.length > 2 && (
-                      <div className="text-xs text-muted-foreground">+{dayVisits.length - 2} ta</div>
+                    {dayVisits.length > 3 && (
+                      <div className="text-xs text-muted-foreground">+{dayVisits.length - 3} ta</div>
                     )}
                   </div>
                 </div>
               );
             })}
           </div>
+          {weekVisits.length >= 100 && (
+            <p className="text-xs text-muted-foreground mt-3">Haftada 100 tadan ortiq tashrif bor — faqat birinchi 100 tasi ko'rsatildi.</p>
+          )}
         </div>
       ) : (
         <div className="bg-white dark:bg-slate-800 rounded-2xl border border-border shadow-sm overflow-hidden">
@@ -1032,7 +1256,9 @@ const handleSave = async (dto: CreateVisitDto, action?: string) => {
                     </tr>
                   </thead>
                   <tbody>
-                    {filtered.map(visit => (
+                    {visits.map(visit => {
+                      const next = getNextStatuses(visit);
+                      return (
                       <tr
                         key={visit.id}
                         className="border-b border-border last:border-0 hover:bg-muted/20 transition-colors"
@@ -1090,45 +1316,57 @@ const handleSave = async (dto: CreateVisitDto, action?: string) => {
                           <div className="text-foreground text-xs font-medium">
                             {formatCurrency(visit.total_amount ?? 0)}
                           </div>
-                          {(visit.debt_amount ?? 0) > 0 && (
+                          {(visit.debt_amount ?? 0) > 0 && !['CANCELLED', 'NO_SHOW'].includes(visit.status) && (
                             <div className="text-red-500 text-xs">
                               Qarz: {formatCurrency(visit.debt_amount ?? 0)}
                             </div>
                           )}
                         </td>
                         <td className="px-4 py-3">
-                          <select
-                            value={visit.status}
-                            onChange={e => handleStatusChange(visit.id, e.target.value)}
-                            disabled={actionLoading}
-                            className="px-2 py-1 rounded-lg text-xs border border-border bg-background text-foreground font-medium focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-50 cursor-pointer"
-                          >
-                            {statusOptions.map(s => (
-                              <option key={s} value={s}>{getStatusLabel(s)}</option>
-                            ))}
-                          </select>
+                          {canUpdate && next.length > 0 ? (
+                            <select
+                              value={visit.status}
+                              onChange={e => onInlineStatusSelect(visit, e.target.value)}
+                              disabled={actionLoading}
+                              className="px-2 py-1 rounded-lg text-xs border border-border bg-background text-foreground font-medium focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-50 cursor-pointer"
+                            >
+                              <option value={visit.status}>{getStatusLabel(visit.status)}</option>
+                              {next.map(s => (
+                                <option key={s} value={s}>→ {getStatusLabel(s)}</option>
+                              ))}
+                            </select>
+                          ) : (
+                            <span className={`px-2.5 py-1 rounded-full text-xs font-medium ${getStatusColor(visit.status)}`}>
+                              {getStatusLabel(visit.status)}
+                            </span>
+                          )}
                         </td>
                         <td className="px-4 py-3">
                           <div className="flex items-center gap-1">
                             <button
                               type="button"
+                              title="Ko'rish"
                               onClick={() => setDetailVisitId(visit.id)}
                               className="p-1.5 hover:bg-blue-50 dark:hover:bg-blue-900/20 rounded-lg text-blue-600 transition-colors"
                             >
                               <Eye size={14} />
                             </button>
-                            <button
-                              type="button"
-                              onClick={() => { setEditVisit(visit); setShowModal(true); }}
-                              className="p-1.5 hover:bg-muted rounded-lg text-muted-foreground transition-colors"
-                            >
-                              <Edit size={14} />
-                            </button>
+                            {canUpdate && (
+                              <button
+                                type="button"
+                                title="Tahrirlash"
+                                onClick={() => { setEditVisit(visit); setShowModal(true); }}
+                                className="p-1.5 hover:bg-muted rounded-lg text-muted-foreground transition-colors"
+                              >
+                                <Edit size={14} />
+                              </button>
+                            )}
                           </div>
                         </td>
                       </tr>
-                    ))}
-                    {filtered.length === 0 && (
+                      );
+                    })}
+                    {visits.length === 0 && (
                       <tr>
                         <td colSpan={7} className="px-4 py-12 text-center text-muted-foreground">
                           Tashriflar topilmadi
@@ -1158,7 +1396,6 @@ const handleSave = async (dto: CreateVisitDto, action?: string) => {
       {showModal && (
         <VisitModal
           visit={editVisit}
-          clients={clients}
           onClose={() => { setShowModal(false); setEditVisit(null); }}
           onSave={handleSave}
           isLoading={actionLoading}
@@ -1169,9 +1406,19 @@ const handleSave = async (dto: CreateVisitDto, action?: string) => {
         <VisitDetailPanel
           visitId={detailVisitId}
           onClose={() => setDetailVisitId(null)}
-          onUpdated={fetchVisits}
+          onUpdated={refresh}
         />
       )}
+
+      <CancelVisitDialog
+        open={pendingCancelId !== null}
+        onOpenChange={open => !open && setPendingCancelId(null)}
+        onConfirm={() => {
+          const id = pendingCancelId;
+          setPendingCancelId(null);
+          if (id) handleStatusChange(id, 'CANCELLED');
+        }}
+      />
     </div>
   );
 }

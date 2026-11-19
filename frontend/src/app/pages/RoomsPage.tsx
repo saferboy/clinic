@@ -6,6 +6,8 @@ import { roomsApi, CreateRoomDto, RoomStats } from '../api/rooms.service';
 import { departmentsApi, Department } from '../api/departments.service';
 import type { Room } from '../types';
 import { toast } from 'sonner';
+import { getErrorMessage } from '../utils/errors';
+import { usePermissions } from '../contexts/AuthContext';
 import {
   AlertDialog,
   AlertDialogAction,
@@ -17,9 +19,10 @@ import {
   AlertDialogTitle,
 } from '../components/ui/alert-dialog';
 
-function RoomModal({ room, onClose, onSave, departments }: {
+function RoomModal({ room, onClose, onSave, departments, saving }: {
   room: Partial<Room> | null;
   onClose: () => void;
+  saving: boolean;
   onSave: (r: CreateRoomDto) => void;
   departments: Department[];
 }) {
@@ -43,7 +46,8 @@ function RoomModal({ room, onClose, onSave, departments }: {
       title={room?.id ? 'Xonani tahrirlash' : 'Yangi xona'}
       onClose={onClose}
       size="md"
-      onSave={() => onSave(form)}
+      saveLoading={saving}
+      onSave={() => { if (!saving) onSave(form); }}
     >
       <div className="grid grid-cols-2 gap-3">
         <div>
@@ -132,6 +136,8 @@ export function RoomsPage() {
   const [stats, setStats] = useState<RoomStats>({ total: 0, available: 0, occupied: 0, maintenance: 0, closed: 0 });
   const [departments, setDepartments] = useState<Department[]>([]);
   const fetchAbortRef = useRef<AbortController | null>(null);
+  const [saving, setSaving] = useState(false);
+  const { canCreate, canUpdate, canDelete } = usePermissions('room');
 
   const fetchRooms = async () => {
     if (fetchAbortRef.current) fetchAbortRef.current.abort();
@@ -150,7 +156,7 @@ export function RoomsPage() {
     } catch (error) {
       if (signal.aborted) return;
       console.error('Xonalarni yuklashda xatolik:', error);
-      toast.error('Xonalarni yuklashda xatolik yuz berdi');
+      toast.error(getErrorMessage(error, 'Xonalarni yuklashda xatolik yuz berdi'));
     } finally {
       if (!signal.aborted) setLoading(false);
     }
@@ -184,7 +190,9 @@ export function RoomsPage() {
   }, [pagination.page, pagination.limit, statusFilter]);
 
   const handleSave = async (form: CreateRoomDto) => {
+    if (saving) return;
     try {
+      setSaving(true);
       if (editRoom?.id) {
         await roomsApi.update(editRoom.id, form);
         toast.success('Xona muvaffaqiyatli yangilandi');
@@ -198,56 +206,9 @@ export function RoomsPage() {
       fetchStats();
     } catch (error: any) {
       console.error('Xonani saqlashda xatolik:', error);
-
-      // Extract error message
-      let message = 'Xonani saqlashda xatolik yuz berdi';
-
-      // Our custom API client structure: error.data or error.message
-      if (error?.data?.message) {
-        message = error.data.message;
-      } else if (error?.data?.errors) {
-        // Validation errors
-      } else if (error?.message) {
-        message = error.message;
-      }
-
-      // Show error toast with network error handling
-      if (message.includes('Network Error') || message.includes('fetch')) {
-        toast.error('Tarmoq xatosi: Serverga ulanib bo\'lmadi', {
-          duration: 5000,
-        });
-      } else if (message.includes('Bu xona raqami allaqachon mavjud')) {
-        toast.error('Xatolik: Bu xona raqami allaqachon mavjud. Iltimos, boshqa xona raqamini kiriting', {
-          duration: 5000,
-        });
-      } else if (message.includes('Bu xona nomi allaqachon mavjud')) {
-        toast.error('Xatolik: Bu xona nomi allaqachon mavjud', {
-          duration: 5000,
-        });
-      } else {
-        // Handle validation errors with field-specific messages
-        const errors = error?.data?.errors;
-        if (errors && typeof errors === 'object') {
-          // Collect all validation messages and clean them up
-          const errorMessages = Object.values(errors)
-            .flat()
-            .filter((msg: any): msg is string => typeof msg === 'string');
-          
-          if (errorMessages.length > 0) {
-            // Show each validation error on a new line
-            const formattedMessage = errorMessages.join('\n');
-            toast.error(`Validatsiya xatosi:\n${formattedMessage}`, {
-              duration: 6000,
-            });
-          } else {
-            toast.error(message, { duration: 5000 });
-          }
-        } else {
-          toast.error(message, {
-            duration: 5000,
-          });
-        }
-      }
+      toast.error(getErrorMessage(error, 'Xonani saqlashda xatolik yuz berdi'), { duration: 6000 });
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -258,13 +219,7 @@ export function RoomsPage() {
       fetchRooms();
     } catch (error: any) {
       console.error('Xona statusini o\'zgartirishda xatolik:', error);
-      let message = 'Xona holatini o\'zgartirishda xatolik yuz berdi';
-      if (error?.response?.data?.message) {
-        message = error.response.data.message;
-      } else if (error?.message) {
-        message = error.message;
-      }
-      toast.error(message, { duration: 5000 });
+      toast.error(getErrorMessage(error, 'Xona holatini o\'zgartirishda xatolik yuz berdi'), { duration: 5000 });
     }
   };
 
@@ -277,19 +232,9 @@ export function RoomsPage() {
       fetchStats();
     } catch (error: any) {
       console.error('Xonani o\'chirishda xatolik:', error);
-      let message = 'Xonani o\'chirishda xatolik yuz berdi';
-      if (error?.response?.data?.message) {
-        message = error.response.data.message;
-      } else if (error?.message) {
-        message = error.message;
-      }
-      toast.error(message, { duration: 5000 });
+      toast.error(getErrorMessage(error, 'Xonani o\'chirishda xatolik yuz berdi'), { duration: 5000 });
     }
   };
-
-  if (loading) {
-    return <div className="flex items-center justify-center h-64"><div className="text-muted-foreground">Yuklanmoqda...</div></div>;
-  }
 
   return (
     <div className="space-y-4">
@@ -316,7 +261,7 @@ export function RoomsPage() {
       {/* Status Filter */}
       <div className="flex gap-2">
         <button
-          onClick={() => setStatusFilter('ALL')}
+          onClick={() => { setStatusFilter('ALL'); setPagination(p => ({ ...p, page: 1 })); }}
           className={`px-4 py-2 rounded-xl text-sm font-medium transition-colors ${
             statusFilter === 'ALL'
               ? 'bg-blue-600 text-white'
@@ -325,7 +270,7 @@ export function RoomsPage() {
           Barchasi
         </button>
         <button
-          onClick={() => setStatusFilter('AVAILABLE')}
+          onClick={() => { setStatusFilter('AVAILABLE'); setPagination(p => ({ ...p, page: 1 })); }}
           className={`px-4 py-2 rounded-xl text-sm font-medium transition-colors flex items-center gap-2 ${
             statusFilter === 'AVAILABLE'
               ? 'bg-green-600 text-white'
@@ -335,7 +280,7 @@ export function RoomsPage() {
           Bo'sh
         </button>
         <button
-          onClick={() => setStatusFilter('OCCUPIED')}
+          onClick={() => { setStatusFilter('OCCUPIED'); setPagination(p => ({ ...p, page: 1 })); }}
           className={`px-4 py-2 rounded-xl text-sm font-medium transition-colors flex items-center gap-2 ${
             statusFilter === 'OCCUPIED'
               ? 'bg-amber-600 text-white'
@@ -345,7 +290,7 @@ export function RoomsPage() {
           Band
         </button>
         <button
-          onClick={() => setStatusFilter('MAINTENANCE')}
+          onClick={() => { setStatusFilter('MAINTENANCE'); setPagination(p => ({ ...p, page: 1 })); }}
           className={`px-4 py-2 rounded-xl text-sm font-medium transition-colors flex items-center gap-2 ${
             statusFilter === 'MAINTENANCE'
               ? 'bg-red-600 text-white'
@@ -355,7 +300,7 @@ export function RoomsPage() {
           Ta'mirda
         </button>
         <button
-          onClick={() => setStatusFilter('CLOSED')}
+          onClick={() => { setStatusFilter('CLOSED'); setPagination(p => ({ ...p, page: 1 })); }}
           className={`px-4 py-2 rounded-xl text-sm font-medium transition-colors flex items-center gap-2 ${
             statusFilter === 'CLOSED'
               ? 'bg-gray-600 text-white'
@@ -368,19 +313,25 @@ export function RoomsPage() {
 
       <div className="flex justify-between items-center">
         <h3 className="font-semibold text-foreground">
-          {statusFilter === 'ALL' ? 'Barcha xonalar' : statusLabels[statusFilter]} ({rooms.length} ta)
+          {statusFilter === 'ALL' ? 'Barcha xonalar' : statusLabels[statusFilter]} ({pagination.total} ta)
         </h3>
-        <button
+        {canCreate && <button
           onClick={() => { setEditRoom(null); setShowModal(true); }}
           className="px-4 py-2.5 rounded-xl bg-blue-600 text-white text-sm hover:bg-blue-700 transition-colors flex items-center gap-2 font-medium">
           <Plus size={16} />
           Yangi xona
-        </button>
+        </button>}
       </div>
 
       {/* Room Grid Cards */}
+      {loading && (
+        <div className="flex items-center justify-center h-40 text-muted-foreground">Yuklanmoqda...</div>
+      )}
+      {!loading && rooms.length === 0 && (
+        <div className="flex items-center justify-center h-40 text-muted-foreground">Xonalar topilmadi</div>
+      )}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-        {rooms.map(room => (
+        {!loading && rooms.map(room => (
           <div key={room.id} className={`bg-white dark:bg-slate-800 rounded-2xl border-2 shadow-sm overflow-hidden transition-all hover:shadow-md ${statusColors[room.status] || 'border-gray-200 dark:border-gray-800'}`}>
             <div className="p-3">
               <div className="flex items-start justify-between mb-2">
@@ -394,16 +345,16 @@ export function RoomsPage() {
                   </div>
                 </div>
                 <div className="flex gap-1">
-                  <button
+                  {canUpdate && <button
                     onClick={() => { setEditRoom(room); setShowModal(true); }}
                     className="p-1.5 hover:bg-muted rounded-lg text-muted-foreground transition-colors">
                     <Edit size={15} />
-                  </button>
-                  <button
+                  </button>}
+                  {canDelete && <button
                     onClick={() => setDeleteRoomId(room.id)}
                     className="p-1.5 hover:bg-red-50 rounded-lg text-red-600 transition-colors">
                     <X size={15} />
-                  </button>
+                  </button>}
                 </div>
               </div>
 
@@ -447,6 +398,7 @@ export function RoomsPage() {
           room={editRoom}
           onClose={() => { setShowModal(false); setEditRoom(null); }}
           onSave={handleSave}
+          saving={saving}
           departments={departments}
         />
       )}

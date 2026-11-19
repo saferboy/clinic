@@ -1,9 +1,12 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
-import { Plus, Edit, Trash2, Shield, Loader2, Search, Filter } from 'lucide-react';
+import { Plus, Edit, Trash2, Shield, Loader2, Search, Filter, Key } from 'lucide-react';
 import { PaginationBar } from '../components/ui/PaginationBar';
 import { BaseModal } from '../components/ui/BaseModal';
 import { formatDate } from '../utils/formatters';
 import { toast } from 'sonner';
+import { useDebounce } from '../hooks/useDebounce';
+import { getErrorMessage } from '../utils/errors';
+import { usePermissions } from '../contexts/AuthContext';
 import { userRolesApi, UserRole, CreateUserRoleDto, UpdateUserRoleDto } from '../api/user-roles.service';
 
 type StatusFilter = 'ALL' | 'ACTIVE' | 'INACTIVE' | 'ARCHIVED';
@@ -11,7 +14,9 @@ type StatusFilter = 'ALL' | 'ACTIVE' | 'INACTIVE' | 'ARCHIVED';
 export function UserRolesPage() {
   const [roles, setRoles] = useState<UserRole[]>([]);
   const [loading, setLoading] = useState(true);
-  const [search, setSearch] = useState('');
+  const [searchInput, setSearchInput] = useState('');
+  const search = useDebounce(searchInput.trim(), 400);
+  const { canCreate, canUpdate, canDelete } = usePermissions('role');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('ALL');
   const [showModal, setShowModal] = useState(false);
   const [editRole, setEditRole] = useState<UserRole | null>(null);
@@ -45,18 +50,24 @@ export function UserRolesPage() {
       setTotalPages(pag.totalPages);
     } catch (error: any) {
       if (signal.aborted) return;
-      toast.error(error.message || 'Rollarni yuklashda xatolik');
+      toast.error(getErrorMessage(error, 'Rollarni yuklashda xatolik'));
     } finally {
       if (!signal.aborted) setLoading(false);
     }
   }, [page, limit, search, statusFilter]);
+
+  // Qidiruv o'zgarganda birinchi sahifaga
+  useEffect(() => { setPage(1); }, [search]);
 
   useEffect(() => {
     fetchRoles();
     return () => fetchAbortRef.current?.abort();
   }, [fetchRoles]);
 
+  const [saving, setSaving] = useState(false);
   const handleSave = async (dto: CreateUserRoleDto | UpdateUserRoleDto) => {
+    if (saving) return;
+    setSaving(true);
     try {
       if (editRole) {
         await userRolesApi.update(editRole.id, dto as UpdateUserRoleDto);
@@ -69,7 +80,9 @@ export function UserRolesPage() {
       setEditRole(null);
       fetchRoles();
     } catch (error: any) {
-      toast.error(error.message || 'Saqlashda xatolik');
+      toast.error(getErrorMessage(error, 'Saqlashda xatolik'));
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -79,7 +92,7 @@ export function UserRolesPage() {
       toast.success('Rol muvaffaqiyatli o\'chirildi');
       fetchRoles();
     } catch (error: any) {
-      toast.error(error.message || 'O\'chirishda xatolik');
+      toast.error(getErrorMessage(error, 'O\'chirishda xatolik'));
     } finally {
       setDeleteConfirm(null);
     }
@@ -124,8 +137,8 @@ export function UserRolesPage() {
           <div className="flex-1 relative">
             <Search size={16} className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" />
             <input
-              value={search}
-              onChange={e => setSearch(e.target.value)}
+              value={searchInput}
+              onChange={e => setSearchInput(e.target.value)}
               placeholder="Rol nomi yoki tavsif bo'yicha qidirish..."
               className="w-full pl-9 pr-4 py-2.5 rounded-xl border border-border bg-white dark:bg-slate-800 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
             />
@@ -133,7 +146,7 @@ export function UserRolesPage() {
           <div className="flex gap-2 flex-wrap">
             <select
               value={statusFilter}
-              onChange={e => setStatusFilter(e.target.value as StatusFilter)}
+              onChange={e => { setStatusFilter(e.target.value as StatusFilter); setPage(1); }}
               className="px-3 py-2.5 rounded-xl border border-border bg-white dark:bg-slate-800 text-sm focus:outline-none"
             >
               <option value="ALL">Barcha holat</option>
@@ -141,13 +154,13 @@ export function UserRolesPage() {
               <option value="INACTIVE">Nofaol</option>
               <option value="ARCHIVED">Arxivlangan</option>
             </select>
-            <button
+            {canCreate && <button
               onClick={openCreateModal}
               className="px-4 py-2.5 rounded-xl bg-blue-600 text-white text-sm hover:bg-blue-700 transition-colors flex items-center gap-2 font-medium"
             >
               <Plus size={16} />
               <span>Yangi rol</span>
-            </button>
+            </button>}
           </div>
         </div>
       </div>
@@ -222,20 +235,20 @@ export function UserRolesPage() {
                       </td>
                       <td className="px-4 py-3">
                         <div className="flex items-center gap-1">
-                          <button
+                          {canUpdate && <button
                             onClick={() => openEditModal(role)}
                             className="p-1.5 hover:bg-muted rounded-lg text-muted-foreground transition-colors"
                             title="Tahrirlash"
                           >
                             <Edit size={15} />
-                          </button>
-                          <button
+                          </button>}
+                          {canDelete && <button
                             onClick={() => setDeleteConfirm(role)}
                             className="p-1.5 hover:bg-red-50 dark:hover:bg-red-900/20 rounded-lg text-red-500 transition-colors"
                             title="O'chirish"
                           >
                             <Trash2 size={15} />
-                          </button>
+                          </button>}
                         </div>
                       </td>
                     </tr>
@@ -272,6 +285,7 @@ export function UserRolesPage() {
           role={editRole}
           onClose={() => { setShowModal(false); setEditRole(null); }}
           onSave={handleSave}
+          saving={saving}
         />
       )}
 
@@ -301,6 +315,8 @@ const PERMISSIONS_CONFIG = [
   { key: 'role',         label: 'Rollar' },
   { key: 'source',       label: 'Manbalar' },
   { key: 'referral',     label: 'Tavsiyalar' },
+  { key: 'settings',     label: 'Klinika sozlamalari' },
+  { key: 'location',     label: 'Hududlar (viloyat/tuman)' },
 ];
 
 const ACTIONS = [
@@ -315,9 +331,11 @@ function RoleModal({
   role,
   onClose,
   onSave,
+  saving = false,
 }: {
   role: UserRole | null;
   onClose: () => void;
+  saving?: boolean;
   onSave: (dto: CreateUserRoleDto | UpdateUserRoleDto) => void;
 }) {
   const [isAll, setIsAll] = useState(role?.permissions?.all === true);
@@ -388,7 +406,8 @@ function RoleModal({
       onClose={onClose}
       size="2xl"
       scrollable
-      onSave={handleSubmit}
+      onSave={() => { if (!saving) handleSubmit(); }}
+      saveLoading={saving}
     >
 
           {/* Nomi + Tavsif */}

@@ -5,6 +5,10 @@ import { BaseModal } from '../components/ui/BaseModal';
 import { PaginationBar } from '../components/ui/PaginationBar';
 import { referralsApi, Referral } from '../api/referrals.service';
 import { toast } from 'sonner';
+import { getErrorMessage } from '../utils/errors';
+import { normalizePhone, validatePhone } from '../utils/phone';
+import { PhoneInput } from '../components/ui/PhoneInput';
+import { usePermissions } from '../contexts/AuthContext';
 import {
   AlertDialog,
   AlertDialogAction,
@@ -33,12 +37,18 @@ function ReferralModal({ referral, onClose, onSave }: {
       title={referral?.id ? 'Tavsiyachini tahrirlash' : 'Yangi tavsiyachi'}
       onClose={onClose}
       size="md"
-      onSave={() => onSave({
+      onSave={() => {
+        if (form.phone.trim()) {
+          const phoneError = validatePhone(form.phone);
+          if (phoneError) { toast.error(phoneError); return; }
+        }
+        onSave({
         full_name: form.full_name,
-        phone: form.phone || undefined,
+        phone: form.phone.trim() ? normalizePhone(form.phone) : undefined,
         description: form.description || undefined,
         status: form.status,
-      })}
+      });
+      }}
     >
       <div>
         <label className="text-sm font-medium mb-1 block">F.I.O *</label>
@@ -51,11 +61,10 @@ function ReferralModal({ referral, onClose, onSave }: {
       </div>
       <div>
         <label className="text-sm font-medium mb-1 block">Telefon</label>
-        <input
+        <PhoneInput
           value={form.phone}
-          onChange={e => setForm({ ...form, phone: e.target.value })}
+          onChange={v => setForm({ ...form, phone: v })}
           className="w-full px-3 py-2 rounded-xl border border-border bg-background text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
-          placeholder="+998901234567"
         />
       </div>
       <div>
@@ -142,13 +151,7 @@ export function ReferralsPage() {
       setEditReferral(null);
       fetchReferrals();
     } catch (error: unknown) {
-      const err = error as { data?: { message?: string }; message?: string };
-      const msg = err?.data?.message || err?.message || 'Saqlashda xatolik yuz berdi';
-      if (msg.includes('allaqachon') || msg.includes('mavjud')) {
-        toast.error('Bu telefon raqam allaqachon mavjud', { duration: 5000 });
-      } else {
-        toast.error(msg, { duration: 5000 });
-      }
+      toast.error(getErrorMessage(error, 'Saqlashda xatolik yuz berdi'), { duration: 5000 });
     }
   };
 
@@ -159,12 +162,13 @@ export function ReferralsPage() {
       setDeleteId(null);
       fetchReferrals();
     } catch (error: unknown) {
-      const err = error as { data?: { message?: string }; message?: string };
-      toast.error(err?.data?.message || err?.message || "O'chirishda xatolik yuz berdi", { duration: 5000 });
+      toast.error(getErrorMessage(error, "O'chirishda xatolik yuz berdi"), { duration: 5000 });
     }
   };
 
-  if (loading && referrals.length === 0) {
+  const { canCreate, canUpdate, canDelete } = usePermissions('referral');
+
+  if (loading && referrals.length === 0 && !search) {
     return <div className="flex items-center justify-center h-64"><div className="text-muted-foreground">Yuklanmoqda...</div></div>;
   }
 
@@ -175,13 +179,13 @@ export function ReferralsPage() {
         <h3 className="font-semibold text-xl text-foreground">
           Tavsiyachilar ({pagination.total} ta)
         </h3>
-        <button
+        {canCreate && <button
           onClick={() => { setEditReferral(null); setShowModal(true); }}
           className="px-5 py-3 rounded-xl bg-blue-600 text-white text-base hover:bg-blue-700 transition-colors flex items-center gap-2 font-medium"
         >
           <Plus size={18} />
           Yangi tavsiyachi
-        </button>
+        </button>}
       </div>
 
       {/* Search */}
@@ -279,18 +283,18 @@ export function ReferralsPage() {
                 </td>
                 <td className="px-6 py-4 text-right">
                   <div className="flex justify-end gap-2">
-                    <button
+                    {canUpdate && <button
                       onClick={() => { setEditReferral(ref); setShowModal(true); }}
                       className="p-2 hover:bg-muted rounded-lg text-muted-foreground transition-colors"
                     >
                       <Edit size={18} />
-                    </button>
-                    <button
+                    </button>}
+                    {canDelete && <button
                       onClick={() => setDeleteId(ref.id)}
                       className="p-2 hover:bg-red-50 rounded-lg text-red-600 transition-colors"
                     >
                       <Trash2 size={18} />
-                    </button>
+                    </button>}
                   </div>
                 </td>
               </tr>

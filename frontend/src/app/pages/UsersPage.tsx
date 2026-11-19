@@ -1,12 +1,29 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { useDebounce } from '../hooks/useDebounce';
-import { Plus, Edit, Trash2, Shield, Key, Loader2, Search, Filter, Eye, EyeOff } from 'lucide-react';
+import { Plus, Edit, Trash2, Shield, Key, Loader2, Search, Filter, Eye, EyeOff, Copy, Download } from 'lucide-react';
 import { PaginationBar } from '../components/ui/PaginationBar';
 import { BaseModal } from '../components/ui/BaseModal';
 import { toast } from 'sonner';
+import { validatePassword } from '../utils/password';
 import { usersService, type UsersStats } from '../api/users.service';
 import type { FrontendUser } from '../api/users.types';
 import { userRolesApi } from '../api/user-roles.service';
+import type { CreateUserDto } from '../api/users.types';
+import { saveBlob } from '../api/client';
+import { getErrorMessage } from '../utils/errors';
+import { normalizePhone, validatePhone } from '../utils/phone';
+import { PhoneInput } from '../components/ui/PhoneInput';
+import { usePermissions } from '../contexts/AuthContext';
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '../components/ui/alert-dialog';
 
 type RoleWithPermissions = { id: number; name: string; permissions: Record<string, any> | null };
 
@@ -105,19 +122,30 @@ function UserModal({ user, roles, onClose, onSave }: {
     if (!form.login.trim()) newErrors.login = 'Iltimos, loginni kiriting';
     if (!form.full_name.trim()) newErrors.full_name = 'Iltimos, to\'liq ismni kiriting';
     if (!form.phone.trim() || form.phone.trim() === '+998') newErrors.phone = 'Iltimos, telefon raqamini kiriting';
+    else {
+      const phoneError = validatePhone(form.phone);
+      if (phoneError) newErrors.phone = phoneError;
+    }
     if (!user && !form.password.trim()) newErrors.password = 'Iltimos, parolni kiriting';
+    else if (form.password.trim()) {
+      const pwError = validatePassword(form.password);
+      if (pwError) newErrors.password = pwError;
+    }
     setErrors(newErrors);
     return Object.keys(newErrors).length === 0;
   };
 
+  const [submitting, setSubmitting] = useState(false);
   const handleSubmit = async () => {
+    if (submitting) return;
     if (!validate()) return;
+    setSubmitting(true);
     try {
       await onSave({
         login: form.login.trim(),
         ...(form.password.trim() && { password: form.password }),
         ...(form.full_name.trim() && { full_name: form.full_name.trim() }),
-        ...(form.phone.trim() && { phone: form.phone.trim() }),
+        ...(form.phone.trim() && { phone: normalizePhone(form.phone) }),
         ...(form.role_id && { role_id: form.role_id }),
         status: form.status,
       });
@@ -137,6 +165,8 @@ function UserModal({ user, roles, onClose, onSave }: {
         });
         setErrors(prev => ({ ...prev, ...newErrors }));
       }
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -146,6 +176,7 @@ function UserModal({ user, roles, onClose, onSave }: {
       onClose={onClose}
       size="md"
       onSave={handleSubmit}
+      saveLoading={submitting}
     >
       <div className="grid grid-cols-2 gap-3">
             <div className="col-span-2">
@@ -164,9 +195,8 @@ function UserModal({ user, roles, onClose, onSave }: {
             </div>
             <div>
               <label className="text-sm font-medium mb-1 block">Telefon *</label>
-              <input value={form.phone} onChange={e => setForm({ ...form, phone: e.target.value })}
-                className={`w-full px-3 py-2 rounded-xl border ${errors.phone ? 'border-red-500' : 'border-border'} bg-background text-sm focus:outline-none focus:ring-2 focus:ring-blue-500`}
-                placeholder="+998901234567" />
+              <PhoneInput value={form.phone} onChange={v => setForm({ ...form, phone: v })}
+                className={`w-full px-3 py-2 rounded-xl border ${errors.phone ? 'border-red-500' : 'border-border'} bg-background text-sm focus:outline-none focus:ring-2 focus:ring-blue-500`} />
               {errors.phone && <p className="text-xs text-red-500 mt-1">{errors.phone}</p>}
             </div>
             <div>
@@ -311,22 +341,65 @@ function FilterBar({
 function PasswordResetModal({ user, onClose, onReset }: {
   user: FrontendUser;
   onClose: () => void;
-  onReset: (id: number, newPassword?: string) => Promise<void>;
+  onReset: (id: number, newPassword?: string) => Promise<string | undefined>;
 }) {
   const [newPassword, setNewPassword] = useState('');
   const [useCustom, setUseCustom] = useState(false);
   const [loading, setLoading] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
+  const [tempPassword, setTempPassword] = useState<string | null>(null);
 
   const handleReset = async () => {
+    if (loading) return;
     setLoading(true);
     try {
-      await onReset(user.id, useCustom ? newPassword : undefined);
-      onClose();
+      const temp = await onReset(user.id, useCustom ? newPassword : undefined);
+      if (!useCustom && temp) {
+        // Vaqtinchalik parolni modalda ko'rsatamiz (nusxa olish uchun)
+        setTempPassword(temp);
+      } else {
+        onClose();
+      }
+    } catch {
+      // xabar onReset ichida ko'rsatilgan
     } finally {
       setLoading(false);
     }
   };
+
+  const copyTemp = async () => {
+    if (!tempPassword) return;
+    try {
+      await navigator.clipboard.writeText(tempPassword);
+      toast.success('Parol nusxalandi');
+    } catch {
+      toast.error("Nusxa olib bo'lmadi — qo'lda ko'chiring");
+    }
+  };
+
+  if (tempPassword) {
+    return (
+      <BaseModal title="Parol tiklandi" onClose={onClose} size="md" footer={
+        <button onClick={onClose} className="flex-1 py-2.5 bg-blue-600 text-white rounded-xl text-sm hover:bg-blue-700 transition-colors font-medium">Yopish</button>
+      }>
+        <p className="text-sm text-muted-foreground">
+          <span className="font-medium text-foreground">{user.fullName || user.login}</span> uchun vaqtinchalik parol:
+        </p>
+        <div className="flex items-center gap-2">
+          <code className="flex-1 px-3 py-2.5 rounded-xl bg-muted font-mono text-base select-all break-all">{tempPassword}</code>
+          <button onClick={copyTemp} title="Nusxa olish"
+            className="px-3 py-2.5 rounded-xl border border-border hover:bg-muted transition-colors flex items-center gap-1.5 text-sm">
+            <Copy size={16} /> Nusxa
+          </button>
+        </div>
+        <div className="bg-amber-50 dark:bg-amber-900/10 border border-amber-200 dark:border-amber-800 rounded-xl p-3">
+          <p className="text-xs text-amber-700 dark:text-amber-400">
+            ⚠️ Bu parol qayta ko'rsatilmaydi. Foydalanuvchiga yetkazing va birinchi kirishda o'zgartirishni so'rang.
+          </p>
+        </div>
+      </BaseModal>
+    );
+  }
 
   return (
     <BaseModal
@@ -338,7 +411,7 @@ function PasswordResetModal({ user, onClose, onReset }: {
           <button onClick={onClose} className="flex-1 py-2.5 border border-border rounded-xl text-sm hover:bg-muted transition-colors">Bekor qilish</button>
           <button
             onClick={handleReset}
-            disabled={useCustom && newPassword.length < 4}
+            disabled={loading || (useCustom && validatePassword(newPassword) !== null)}
             className="flex-1 py-2.5 bg-amber-600 text-white rounded-xl text-sm hover:bg-amber-700 transition-colors font-medium disabled:opacity-50 disabled:cursor-not-allowed"
           >
             {loading ? 'Tiklanmoqda...' : 'Parolni tiklash'}
@@ -366,7 +439,7 @@ function PasswordResetModal({ user, onClose, onReset }: {
                   : 'bg-background text-muted-foreground border-border hover:bg-muted'
                 }`}
             >
-              Avtomatik (1234)
+              Avtomatik
             </button>
             <button
               onClick={() => setUseCustom(true)}
@@ -387,7 +460,7 @@ function PasswordResetModal({ user, onClose, onReset }: {
                   type={showPassword ? 'text' : 'password'}
                   value={newPassword}
                   onChange={e => setNewPassword(e.target.value)}
-                  placeholder="Kamida 4 ta belgi"
+                  placeholder="Kamida 8 belgi, harf va raqam"
                   className="w-full px-3 py-2.5 pr-10 rounded-xl border border-border bg-background text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
                 />
                 <button
@@ -431,6 +504,13 @@ export function UsersPage() {
   const [totalPages, setTotalPages] = useState(0);
   const [total, setTotal] = useState(0);
 
+  const [searchInput, setSearchInput] = useState('');
+  const search = useDebounce(searchInput, 400);
+  const [deleteUserId, setDeleteUserId] = useState<number | null>(null);
+  const [initialLoaded, setInitialLoaded] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const { canCreate, canUpdate, canDelete } = usePermissions('user');
+
   // Har bir loadUsers chaqiruvining so'rovini abort qilish uchun ref
   const loadUsersAbortRef = useRef<AbortController | null>(null);
 
@@ -456,9 +536,12 @@ export function UsersPage() {
       setTotal(meta.total);
     } catch (err: any) {
       if (err?.name === 'AbortError') return; // bekor qilingan so'rov — e'tibor bermaslik
-      setError(err.message || 'User\'larni yuklashda xatolik');
+      setError(getErrorMessage(err, 'User\'larni yuklashda xatolik'));
     } finally {
-      if (!signal.aborted) setLoading(false);
+      if (!signal.aborted) {
+        setLoading(false);
+        setInitialLoaded(true);
+      }
     }
   }, [page, limit, search, filterRole, filterStatus]);
 
@@ -494,9 +577,6 @@ export function UsersPage() {
     loadStats();
   }, [loadRoles, loadStats]);
 
-  const [searchInput, setSearchInput] = useState('');
-  const search = useDebounce(searchInput, 400);
-
   useEffect(() => {
     setPage(1);
   }, [search]);
@@ -509,7 +589,7 @@ export function UsersPage() {
         await usersService.update(editUser.id, data);
         toast.success('Foydalanuvchi muvaffaqiyatli yangilandi');
       } else {
-        await usersService.create(data);
+        await usersService.create(data as CreateUserDto);
         toast.success('Yangi foydalanuvchi muvaffaqiyatli yaratildi');
       }
       setShowModal(false);
@@ -529,7 +609,7 @@ export function UsersPage() {
       // Backend validation xatosi bo'lsa — modal ichiga qaytaramiz (toast emas)
       const hasFieldErrors = err?.data?.errors && Object.keys(err.data.errors).length > 0;
       if (!hasFieldErrors) {
-        toast.error(err.message || 'Saqlashda xatolik yuz berdi');
+        toast.error(getErrorMessage(err, 'Saqlashda xatolik yuz berdi'));
       }
       throw err; // modal ichidagi handleSubmit ushlab oladi
     }
@@ -537,30 +617,43 @@ export function UsersPage() {
 
   // O'chirish
   const handleDelete = async (id: number) => {
-    if (confirm('Foydalanuvchini o\'chirishni tasdiqlaysizmi?')) {
-      try {
-        await usersService.delete(id);
-        toast.success('Foydalanuvchi muvaffaqiyatli o\'chirildi');
-        await Promise.all([loadUsers(), loadStats()]);
-      } catch (err: any) {
-        toast.error(err.message || 'O\'chirishda xatolik yuz berdi');
-      }
+    try {
+      await usersService.delete(id);
+      toast.success('Foydalanuvchi muvaffaqiyatli o\'chirildi');
+      setDeleteUserId(null);
+      await Promise.all([loadUsers(), loadStats()]);
+    } catch (err: any) {
+      toast.error(getErrorMessage(err, 'O\'chirishda xatolik yuz berdi'));
+    }
+  };
+
+  // Excel eksport (joriy filtrlar bilan)
+  const handleExport = async () => {
+    try {
+      setExporting(true);
+      const params = new URLSearchParams();
+      if (search) params.set('search', search);
+      if (filterRole) params.set('role_id', String(filterRole));
+      if (filterStatus) params.set('status', filterStatus);
+      const { blob, filename } = await usersService.exportExcel(params);
+      saveBlob(blob, filename || 'foydalanuvchilar.xlsx');
+      toast.success('Excel fayli yuklandi');
+    } catch (err) {
+      toast.error(getErrorMessage(err, 'Eksportda xatolik yuz berdi'));
+    } finally {
+      setExporting(false);
     }
   };
 
   // Parolni tiklash
-  const handleResetPassword = async (id: number, newPassword?: string) => {
+  const handleResetPassword = async (id: number, newPassword?: string): Promise<string | undefined> => {
     try {
-      const result = await usersService.resetPassword(id, newPassword);
-      const msg = newPassword
-        ? `Parol o'zgartirildi`
-        : `Parol tiklandi: ${result.tempPassword}`;
-      toast.success(msg, { duration: 6000 });
-      if (!newPassword) {
-        toast.info(`Vaqtinchalik parol: ${result.tempPassword}`, { duration: 8000 });
-      }
+      const result: any = await usersService.resetPassword(id, newPassword);
+      const temp: string | undefined = result?.tempPassword ?? result?.data?.tempPassword;
+      toast.success(newPassword ? `Parol o'zgartirildi` : 'Parol tiklandi');
+      return temp;
     } catch (err: any) {
-      toast.error(err.message || 'Parolni tiklashda xatolik yuz berdi');
+      toast.error(getErrorMessage(err, 'Parolni tiklashda xatolik yuz berdi'));
       throw err;
     }
   };
@@ -575,7 +668,8 @@ export function UsersPage() {
 
   const roleName = (user: FrontendUser): UserRole => getRoleName(user);
 
-  if (loading && users.length === 0) {
+  // To'liq sahifa loaderi faqat birinchi yuklashda (keyin qidiruv inputi unmount bo'lmasin)
+  if (loading && !initialLoaded) {
     return (
       <div className="flex items-center justify-center py-20">
         <Loader2 size={32} className="animate-spin text-blue-600" />
@@ -584,7 +678,7 @@ export function UsersPage() {
     );
   }
 
-  if (error && users.length === 0) {
+  if (error && !initialLoaded) {
     return (
       <div className="bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 rounded-xl p-4 text-center">
         <p className="text-red-600 dark:text-red-400 text-sm">{error}</p>
@@ -611,18 +705,30 @@ export function UsersPage() {
             Ruxsatlar matritsasi
           </button>
         </div>
-        <button
-          onClick={() => {
-            if (loadUsersAbortRef.current) loadUsersAbortRef.current.abort();
-            setSearchInput('');
-            setEditUser(null);
-            setShowModal(true);
-          }}
-          className="px-4 py-2.5 rounded-xl bg-blue-600 text-white text-sm hover:bg-blue-700 transition-colors flex items-center gap-2 font-medium"
-        >
-          <Plus size={16} />
-          Yangi foydalanuvchi
-        </button>
+        <div className="flex gap-2">
+          <button
+            onClick={handleExport}
+            disabled={exporting}
+            className="px-4 py-2.5 rounded-xl bg-green-600 text-white text-sm hover:bg-green-700 transition-colors flex items-center gap-2 font-medium disabled:opacity-50"
+          >
+            <Download size={16} />
+            <span className="hidden sm:inline">Excel</span>
+          </button>
+          {canCreate && (
+            <button
+              onClick={() => {
+                if (loadUsersAbortRef.current) loadUsersAbortRef.current.abort();
+                setSearchInput('');
+                setEditUser(null);
+                setShowModal(true);
+              }}
+              className="px-4 py-2.5 rounded-xl bg-blue-600 text-white text-sm hover:bg-blue-700 transition-colors flex items-center gap-2 font-medium"
+            >
+              <Plus size={16} />
+              Yangi foydalanuvchi
+            </button>
+          )}
+        </div>
       </div>
 
       {activeView === 'list' ? (
@@ -657,6 +763,15 @@ export function UsersPage() {
             onReset={handleResetFilters}
           />
 
+          {loading && (
+            <div className="flex items-center justify-center py-6 text-muted-foreground text-sm">
+              <Loader2 size={18} className="animate-spin mr-2" /> Yuklanmoqda...
+            </div>
+          )}
+          {error && !loading && (
+            <div className="text-center text-sm text-red-600">{error}</div>
+          )}
+
           {/* User cards */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
             {users.map(user => {
@@ -675,11 +790,13 @@ export function UsersPage() {
                       </div>
                     </div>
                     <div className="flex gap-1">
-                      <button onClick={() => { setEditUser(user); setShowModal(true); }} className="p-1.5 hover:bg-muted rounded-lg transition-colors text-muted-foreground">
-                        <Edit size={15} />
-                      </button>
-                      {role !== 'admin' && (
-                        <button onClick={() => handleDelete(user.id)} className="p-1.5 hover:bg-red-50 dark:hover:bg-red-900/20 rounded-lg transition-colors text-red-500">
+                      {canUpdate && (
+                        <button onClick={() => { setEditUser(user); setShowModal(true); }} className="p-1.5 hover:bg-muted rounded-lg transition-colors text-muted-foreground">
+                          <Edit size={15} />
+                        </button>
+                      )}
+                      {canDelete && role !== 'admin' && (
+                        <button onClick={() => setDeleteUserId(user.id)} className="p-1.5 hover:bg-red-50 dark:hover:bg-red-900/20 rounded-lg transition-colors text-red-500">
                           <Trash2 size={15} />
                         </button>
                       )}
@@ -699,13 +816,15 @@ export function UsersPage() {
                       <button title="Ruxsatlar" className="p-1.5 hover:bg-muted rounded-lg transition-colors text-muted-foreground">
                         <Shield size={14} />
                       </button>
-                      <button
-                        title="Parolni tiklash"
-                        onClick={() => setResetPasswordUser(user)}
-                        className="p-1.5 hover:bg-muted rounded-lg transition-colors text-muted-foreground"
-                      >
-                        <Key size={14} />
-                      </button>
+                      {canUpdate && (
+                        <button
+                          title="Parolni tiklash"
+                          onClick={() => setResetPasswordUser(user)}
+                          className="p-1.5 hover:bg-muted rounded-lg transition-colors text-muted-foreground"
+                        >
+                          <Key size={14} />
+                        </button>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -804,6 +923,27 @@ export function UsersPage() {
           onSave={handleSave}
         />
       )}
+
+      <AlertDialog open={deleteUserId !== null} onOpenChange={open => !open && setDeleteUserId(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Foydalanuvchini o'chirish</AlertDialogTitle>
+            <AlertDialogDescription>
+              Rostdan ham bu foydalanuvchini o'chirmoqchimisiz? Bu amalni qaytarib bo'lmaydi.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Bekor qilish</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() => deleteUserId && handleDelete(deleteUserId)}
+              className="bg-red-600 hover:bg-red-700"
+            >
+              <Trash2 size={16} className="mr-2" />
+              O'chirish
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       {resetPasswordUser && (
         <PasswordResetModal
