@@ -2,6 +2,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { RoomsService } from './rooms.service';
 import { PrismaService } from '../../prisma/prisma.service';
 import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
+import { RoomStatusEnum } from './dto/create-room.dto';
 
 describe('RoomsService', () => {
   let service: RoomsService;
@@ -48,7 +49,7 @@ describe('RoomsService', () => {
         name: 'Terapiya Kabineti 1',
         room_number: '101',
         department_id: 1,
-        status: 'AVAILABLE' as const,
+        status: RoomStatusEnum.AVAILABLE,
       };
 
       (prisma.department.findUnique as jest.Mock).mockResolvedValue({ id: 1, deleted_at: null });
