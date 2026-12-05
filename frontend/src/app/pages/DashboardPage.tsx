@@ -71,8 +71,10 @@ function StatCard({ label, value, icon, iconBg, sub, subColor }: StatCardProps) 
   );
 }
 
-function AlertCard({ label, value, icon, bg, textColor }: {
+function AlertCard({ label, value, icon, bg, textColor, sub, subTitle }: {
   label: string; value: number; icon: React.ReactNode; bg: string; textColor: string;
+  /** Ixtiyoriy qo'shimcha (ikkinchi darajali) ma'lumot */
+  sub?: string; subTitle?: string;
 }) {
   return (
     <div className={`rounded-2xl p-4 border ${bg} flex items-center gap-4`}>
@@ -80,6 +82,7 @@ function AlertCard({ label, value, icon, bg, textColor }: {
       <div>
         <div className={`text-2xl font-bold ${textColor}`}>{value}</div>
         <div className="text-xs text-muted-foreground mt-0.5">{label}</div>
+        {sub && <div className="text-[11px] text-muted-foreground/80 mt-0.5" title={subTitle}>{sub}</div>}
       </div>
     </div>
   );
@@ -234,7 +237,7 @@ export function DashboardPage() {
           value={kpis ? `${kpis.debtRate}%` : '—'}
           icon={<ShieldAlert size={20} className="text-red-600" />}
           iconBg="bg-red-50 dark:bg-red-900/30"
-          sub={`${clientStats?.debt ?? 0} ta qarzdor mijoz`}
+          sub={`${todayAlerts?.debtClients ?? 0} ta qarzdor mijoz`}
           subColor="text-red-500"
         />
       </div>
@@ -265,6 +268,8 @@ export function DashboardPage() {
         <AlertCard
           label="To'lanmagan tashriflar"
           value={alerts?.pendingPayments ?? 0}
+          sub={alerts?.upcomingPayments ? `+${alerts.upcomingPayments} ta to'lov kutilmoqda` : undefined}
+          subTitle="Hali yakunlanmagan (kutilmoqda / jarayonda) tashriflar — to'lov odatda xizmatdan keyin olinadi"
           icon={<TrendingUp size={22} />}
           bg="bg-amber-50 dark:bg-amber-900/20 border-amber-100 dark:border-amber-900"
           textColor="text-amber-600"
@@ -345,7 +350,10 @@ export function DashboardPage() {
 
         {/* Client breakdown */}
         <div className="bg-white dark:bg-slate-800 rounded-2xl p-5 border border-border shadow-sm">
-          <h3 className="font-semibold text-foreground mb-4">Mijozlar taqsimoti</h3>
+          <h3 className="font-semibold text-foreground mb-4">
+            Mijozlar taqsimoti
+            <span className="ml-2 text-xs font-normal text-muted-foreground">butun klinika bo'yicha</span>
+          </h3>
           {clientStats ? (
             <div className="space-y-3">
               {[
@@ -385,7 +393,7 @@ export function DashboardPage() {
           <div className="grid grid-cols-2 gap-3">
             {[
               {
-                label: 'Shifokorlar',
+                label: 'Shifokor va hamshiralar',
                 value: kpis?.totalDoctors ?? '—',
                 icon: <UserCheck size={20} className="text-blue-600" />,
                 bg: 'bg-blue-50 dark:bg-blue-900/20',

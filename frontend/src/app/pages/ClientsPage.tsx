@@ -412,11 +412,16 @@ export function ClientsPage() {
                   </td>
                   <td className="px-4 py-3 text-muted-foreground">{client.phone}</td>
                   <td className="px-4 py-3">
-                    <span className={`px-2 py-0.5 rounded-full text-xs font-medium ${
-                      client.group?.name === 'VIP' ? 'bg-amber-100 text-amber-700' :
-                      client.group?.name === 'Korporativ' ? 'bg-purple-100 text-purple-700' :
-                      'bg-gray-100 text-gray-700'
-                    }`}>{client.group?.name || 'Oddiy'}</span>
+                    {client.group?.name ? (
+                      <span className={`px-2 py-0.5 rounded-full text-xs font-medium ${
+                        client.group.name === 'VIP' ? 'bg-amber-100 text-amber-700' :
+                        client.group.name === 'Korporativ' ? 'bg-purple-100 text-purple-700' :
+                        'bg-gray-100 text-gray-700'
+                      }`}>{client.group.name}</span>
+                    ) : (
+                      // Guruhsiz mijoz — "Oddiy" haqiqiy guruh nomi bilan adashtirmaslik uchun
+                      <span className="text-xs text-muted-foreground/50">—</span>
+                    )}
                   </td>
                   <td className="px-4 py-3">
                     {client.source ? (

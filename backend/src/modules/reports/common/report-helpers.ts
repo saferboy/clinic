@@ -12,6 +12,57 @@ export const billableVisitWhere = (extra: Prisma.VisitWhereInput = {}): Prisma.V
   ...extra,
 });
 
+/**
+ * Davr bo'yicha pul oqimi — To'lovlar sahifasi (payments/summary) bilan bir xil formula:
+ * - kirim  = Payment INCOME + ClientPaid (mijoz/oldindan to'lov) + OtherPaid INCOME
+ * - chiqim = Payment OUTCOME (qaytarish) + OtherPaid OUTCOME (xarajat)
+ * Avansdan visitga yo'naltirish yangi pul yaratmaydi (ClientPaid qatori visitga bog'lanadi), shuning uchun ikki marta sanalmaydi.
+ * doctorId berilsa — faqat shu shifokor visitlariga bog'langan to'lovlar (OtherPaid kirmaydi).
+ */
+export async function computeCashFlow(
+  prisma: Db,
+  dateRange: Prisma.DateTimeFilter,
+  doctorId?: number,
+) {
+  const visitFilter = doctorId ? { visit: { doctor_id: doctorId } } : {};
+  const [payIn, payOut, clientPaid, otherIn, otherOut] = await Promise.all([
+    prisma.payment.aggregate({
+      where: { payment_date: dateRange, payment_type: 'INCOME', deleted_at: null, ...visitFilter },
+      _sum: { amount: true },
+    }),
+    prisma.payment.aggregate({
+      where: { payment_date: dateRange, payment_type: 'OUTCOME', deleted_at: null, ...visitFilter },
+      _sum: { amount: true },
+    }),
+    prisma.clientPaid.aggregate({
+      where: { payment_date: dateRange, deleted_at: null, ...visitFilter },
+      _sum: { amount: true },
+    }),
+    doctorId
+      ? Promise.resolve({ _sum: { amount: null } })
+      : prisma.otherPaid.aggregate({
+          where: { payment_date: dateRange, type: 'INCOME', deleted_at: null },
+          _sum: { amount: true },
+        }),
+    doctorId
+      ? Promise.resolve({ _sum: { amount: null } })
+      : prisma.otherPaid.aggregate({
+          where: { payment_date: dateRange, type: 'OUTCOME', deleted_at: null },
+          _sum: { amount: true },
+        }),
+  ]);
+
+  const paymentIncome = money(payIn._sum.amount);
+  const prepaidIncome = money(clientPaid._sum.amount);
+  const otherIncome = money(otherIn._sum.amount);
+  const refunds = money(payOut._sum.amount);
+  const otherOutcome = money(otherOut._sum.amount);
+  const totalIncome = paymentIncome + prepaidIncome + otherIncome;
+  const totalOutcome = refunds + otherOutcome;
+
+  return { paymentIncome, prepaidIncome, otherIncome, refunds, otherOutcome, totalIncome, totalOutcome, profit: totalIncome - totalOutcome };
+}
+
 export interface CommissionResult {
   /** doctor_id → komissiya */
   byDoctor: Map<number, Prisma.Decimal>;

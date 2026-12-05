@@ -110,13 +110,15 @@ export interface MonthlyReport {
 }
 
 // ---- Doctor Performance ----
+/** Backend: /reports/doctor-performance/ranking javobi */
 export interface DoctorRanking {
   doctorId: number;
   doctorName: string;
-  visitCount: number;
+  totalVisits: number;
   totalRevenue: number;
-  averagePerVisit: number;
   commission: number;
+  completionRate: number;
+  score: number;
   rank: number;
 }
 
@@ -143,18 +145,26 @@ export interface ServiceReport {
 }
 
 // ---- Client Report ----
+/** Backend: /reports/clients — davrda ro'yxatdan o'tgan mijozlar */
 export interface ClientListReport {
-  data: Array<{
+  period: { from: string; to: string };
+  totalClients: number;
+  activeClients: number;
+  newClients: number;
+  clients: Array<{
     clientId: number;
-    clientName: string;
+    fullName: string;
     phone: string;
+    group: string | null;
+    source: string | null;
     totalVisits: number;
     totalSpent: number;
-    lastVisitDate: string | null;
     balance: number;
     status: string;
+    lastVisitDate: string | null;
+    registeredAt: string;
   }>;
-  total: number;
+  pagination: { page: number; limit: number; total: number; totalPages: number };
 }
 
 // ---- Debt Report ----

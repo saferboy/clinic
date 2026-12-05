@@ -11,6 +11,7 @@ import * as ExcelJS from 'exceljs';
 import { toLocalDateString } from '../../../common/utils/date.util';
 import {
   billableVisitWhere,
+  computeCashFlow,
   computeCommissions,
   computeRoomUsage,
   money,
@@ -215,31 +216,8 @@ export class DailyReportService {
     startOfDay: Date,
     endOfDay: Date,
   ): Promise<DailyFinancialStats> {
-    // Payment yig'indisi (INCOME)
-    const paymentStats = await this.prisma.payment.aggregate({
-      where: {
-        payment_date: {
-          gte: startOfDay,
-          lt: endOfDay,
-        },
-        payment_type: 'INCOME',
-        deleted_at: null,
-      },
-      _sum: { amount: true },
-      _count: { id: true },
-    });
-
-    // ClientPaid yig'indisi
-    const prepaidStats = await this.prisma.clientPaid.aggregate({
-      where: {
-        payment_date: {
-          gte: startOfDay,
-          lt: endOfDay,
-        },
-        deleted_at: null,
-      },
-      _sum: { amount: true },
-    });
+    // Kirim — To'lovlar sahifasi bilan bir xil formula (visit to'lovlari + mijoz to'lovlari + boshqa kirimlar)
+    const cash = await computeCashFlow(this.prisma, { gte: startOfDay, lt: endOfDay });
 
     // Visit yig'indisi
     // CANCELLED/NO_SHOW visitlar summasi va qarzi hisobga olinmaydi
@@ -258,11 +236,9 @@ export class DailyReportService {
       _count: { id: true },
     });
 
-    const totalIncome =
-      (paymentStats._sum.amount?.toNumber() || 0) +
-      (prepaidStats._sum.amount?.toNumber() || 0);
-    const totalPayment = paymentStats._sum.amount?.toNumber() || 0;
-    const totalPrepaid = prepaidStats._sum.amount?.toNumber() || 0;
+    const totalIncome = cash.totalIncome;
+    const totalPayment = cash.paymentIncome;
+    const totalPrepaid = cash.prepaidIncome;
     const averageCheck =
       visitStats._count.id > 0
         ? Math.round(

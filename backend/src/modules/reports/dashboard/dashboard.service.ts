@@ -5,7 +5,7 @@ import { GetDashboardMetricsDto, DashboardPeriod } from './dto/get-dashboard-met
 import * as ExcelJS from 'exceljs';
 import { NON_BILLABLE_STATUSES } from '../../../common/finance/visit-finance';
 import { endOfDay, startOfDay, toLocalDateString } from '../../../common/utils/date.util';
-import { billableVisitWhere, money } from '../common/report-helpers';
+import { billableVisitWhere, computeCashFlow, money } from '../common/report-helpers';
 
 @Injectable()
 export class DashboardService {
@@ -69,11 +69,6 @@ export class DashboardService {
       filters.doctor_id = userId;
     }
     return filters;
-  }
-
-  /** Payment modelida doctor_id yo'q — visit orqali filtrlash */
-  private paymentFilter(filters: { doctor_id?: number }) {
-    return filters.doctor_id ? { visit: { doctor_id: filters.doctor_id } } : {};
   }
 
   /** Client modelida doctor_id yo'q — shu doktorga tashrif buyurganlar */
@@ -147,22 +142,23 @@ export class DashboardService {
   }
 
   private async getPaymentStats(from: Date, to: Date, filters: any) {
-    const totalRevenue = (await this.prisma.payment.aggregate({
-      where: { payment_date: { gte: from, lt: to }, payment_type: 'INCOME', deleted_at: null, ...this.paymentFilter(filters) },
-      _sum: { amount: true },
-    }))._sum.amount?.toNumber() || 0;
-
-    return { totalRevenue };
+    // To'lovlar sahifasidagi "Jami kirim" bilan bir xil: visit to'lovlari + mijoz (oldindan) to'lovlari + boshqa kirimlar
+    const cash = await computeCashFlow(this.prisma, { gte: from, lt: to }, filters.doctor_id);
+    return { totalRevenue: cash.totalIncome };
   }
 
   private async getClientStats(from: Date, to: Date, filters: any) {
-    const totalClients = await this.prisma.client.count({ where: { deleted_at: null, status: 'ACTIVE' } });
+    // Shifokor uchun — faqat unga tashrif buyurgan mijozlar (newClients bilan bir xil filtr)
+    const totalClients = await this.prisma.client.count({
+      where: { deleted_at: null, status: 'ACTIVE', ...this.clientFilter(filters) },
+    });
     const newClients = await this.prisma.client.count({
       where: { created_at: { gte: from, lt: to }, deleted_at: null, ...this.clientFilter(filters) },
     });
 
+    // Shifokorlar hisoboti bilan bir xil: tashrif biriktiriladigan xodimlar (Doctor + Nurse), faqat faollari
     const activeDoctors = await this.prisma.user.count({
-      where: { role: { name: 'Doctor' }, deleted_at: null },
+      where: { role: { name: { in: ['Doctor', 'Nurse'] } }, status: 'ACTIVE', deleted_at: null },
     });
 
     return { totalClients, newClients, activeDoctors };
@@ -308,11 +304,18 @@ export class DashboardService {
       where: { status: 'AVAILABLE', record_status: 'ACTIVE', deleted_at: null },
     });
 
+    // Xizmat ko'rsatilgan, lekin to'lanmagan — zudlik bilan undirish kerak.
+    // (DONE da qarz bo'lmaydi: qarz 0 bo'lsa COMPLETED → DONE, to'lov o'chsa DONE → COMPLETED)
     const pendingPayments = await this.prisma.visit.count({
       where: { debt_amount: { gt: 0 }, status: 'COMPLETED', deleted_at: null, ...filters },
     });
 
-    return { scheduledVisits, debtClients, availableRooms, pendingPayments };
+    // Hali yakunlanmagan, qarzi bor — to'lov kutilmoqda (odatiy holat, ma'lumot uchun)
+    const upcomingPayments = await this.prisma.visit.count({
+      where: { debt_amount: { gt: 0 }, status: { in: ['SCHEDULED', 'IN_PROGRESS'] }, deleted_at: null, ...filters },
+    });
+
+    return { scheduledVisits, debtClients, availableRooms, pendingPayments, upcomingPayments };
   }
 
   async exportDashboard(dto: any): Promise<Buffer> {
@@ -348,7 +351,8 @@ export class DashboardService {
       { alert: 'Rejalashtirilgan Visitlar', count: metrics.alerts.scheduledVisits },
       { alert: 'Qarzdor Mijozlar', count: metrics.alerts.debtClients },
       { alert: 'Bo\'sh Xonalar', count: metrics.alerts.availableRooms },
-      { alert: 'Tugallanmagan To\'lovlar', count: metrics.alerts.pendingPayments },
+      { alert: "To'lanmagan tashriflar (yakunlangan)", count: metrics.alerts.pendingPayments },
+      { alert: "To'lov kutilmoqda (yakunlanmagan)", count: metrics.alerts.upcomingPayments },
     ]);
 
     return Buffer.from(await workbook.xlsx.writeBuffer() as any);

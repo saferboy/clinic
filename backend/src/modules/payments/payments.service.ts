@@ -3,7 +3,9 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { buildXlsx } from '../../common/utils/excel.util';
 import {
+  NON_BILLABLE_STATUSES,
   assertPayable,
+  computeClientBalance,
   lockVisit,
   recalculateVisit,
   updateClientBalance,
@@ -23,6 +25,18 @@ export class PaymentsService {
   // ----------------------------------------------------------------
 
   async createPayment(dto: CreatePaymentDto, userId: number) {
+    // Hech kimga bog'lanmagan to'lov bo'lmasin:
+    // - Kirim faqat visit qarziga (avans uchun — ClientPaid, boshqa kirim — OtherPaid)
+    // - Chiqim visit yoki mijoz avansidan
+    if (dto.payment_type === 'INCOME' && !dto.visit_id) {
+      throw new BadRequestException(
+        "Kirim tashrifga bog'lanishi kerak. Avans uchun 'Mijoz to'lovlari', boshqa kirim uchun 'Boshqa to'lovlar' bo'limidan foydalaning",
+      );
+    }
+    if (dto.payment_type === 'OUTCOME' && !dto.visit_id && !dto.client_id) {
+      throw new BadRequestException("Qaytarish uchun tashrif yoki mijoz ko'rsatilishi kerak");
+    }
+
     const payment = await this.prisma.$transaction(async (tx) => {
       let clientId = dto.client_id;
 
@@ -46,10 +60,31 @@ export class PaymentsService {
               `Qaytarish summasi to'langan summadan oshmasligi kerak. To'langan: ${visit.paid_amount.toFixed(0)} so'm`,
             );
           }
+          // Bekor qilingan / kelinmagan visit puli mijoz avansiga aylangan — qaytarish avansdan oshmasin,
+          // aks holda mijozning boshqa visitlardagi qarzi oshib ketadi
+          if (NON_BILLABLE_STATUSES.includes(visit.status) && visit.client_id) {
+            await tx.$queryRaw`SELECT id FROM clients WHERE id = ${visit.client_id} FOR UPDATE`;
+            const { balance } = await computeClientBalance(tx, visit.client_id);
+            const advance = Prisma.Decimal.max(balance, 0);
+            if (new Prisma.Decimal(dto.amount).gt(advance)) {
+              throw new BadRequestException(
+                `Qaytarish summasi mijoz avansidan oshmasligi kerak. Joriy avans: ${advance.toFixed(0)} so'm`,
+              );
+            }
+          }
         }
       } else if (clientId) {
         const client = await tx.client.findFirst({ where: { id: clientId, deleted_at: null } });
         if (!client) throw new NotFoundException('Mijoz topilmadi');
+        // Tashrifsiz qaytarish — faqat mijoz avansidan (qarz hosil qilmasin)
+        await tx.$queryRaw`SELECT id FROM clients WHERE id = ${clientId} FOR UPDATE`;
+        const { balance } = await computeClientBalance(tx, clientId);
+        const advance = Prisma.Decimal.max(balance, 0);
+        if (new Prisma.Decimal(dto.amount).gt(advance)) {
+          throw new BadRequestException(
+            `Qaytarish summasi mijoz avansidan oshmasligi kerak. Joriy avans: ${advance.toFixed(0)} so'm`,
+          );
+        }
       }
 
       const created = await tx.payment.create({
@@ -513,11 +548,30 @@ export class PaymentsService {
   // OtherPaidGroup
   // ----------------------------------------------------------------
 
+  /** Guruh nomi: bo'sh joylar tozalanadi, bo'sh va takroriy (katta-kichik harf farqisiz) nom rad etiladi */
+  private async normalizeGroupName(name: string, excludeId?: number) {
+    const clean = (name ?? '').trim().replace(/\s+/g, ' ');
+    if (clean.length < 2) {
+      throw new BadRequestException("Guruh nomi kamida 2 belgi bo'lishi kerak");
+    }
+    const dup = await this.prisma.otherPaidGroup.findFirst({
+      where: {
+        name: { equals: clean, mode: 'insensitive' },
+        deleted_at: null,
+        ...(excludeId ? { id: { not: excludeId } } : {}),
+      },
+      select: { id: true },
+    });
+    if (dup) throw new BadRequestException(`"${clean}" nomli guruh allaqachon mavjud`);
+    return clean;
+  }
+
   async createOtherPaidGroup(dto: CreateOtherPaidGroupDto, userId: number) {
+    const name = await this.normalizeGroupName(dto.name);
     const group = await this.prisma.otherPaidGroup.create({
       data: {
-        name: dto.name,
-        description: dto.description,
+        name,
+        description: dto.description?.trim() || null,
         created_at: new Date(),
         updated_at: new Date(),
         registered_by: userId,
@@ -553,7 +607,8 @@ export class PaymentsService {
     const updated = await this.prisma.otherPaidGroup.update({
       where: { id },
       data: {
-        ...dto,
+        ...(dto.name !== undefined && { name: await this.normalizeGroupName(dto.name, id) }),
+        ...(dto.description !== undefined && { description: dto.description.trim() || null }),
         updated_at: new Date(),
         modified_by: userId,
       },

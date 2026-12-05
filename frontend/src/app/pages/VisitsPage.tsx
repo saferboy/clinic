@@ -314,7 +314,7 @@ function VisitModal({ visit, onClose, onSave, isLoading }: {
             </div>
             )}
             <div>
-              <label htmlFor="doctor-select" className="text-sm font-medium mb-1 block">Shifokor</label>
+              <label htmlFor="doctor-select" className="text-sm font-medium mb-1 block">Shifokor / hamshira</label>
               <select
                 id="doctor-select"
                 value={form.doctor_id || ''}
@@ -323,7 +323,9 @@ function VisitModal({ visit, onClose, onSave, isLoading }: {
               >
                 <option value="">Tanlanmagan</option>
                 {doctors.filter(d => d.role && (d.role.name === 'Doctor' || d.role.name === 'Nurse')).map(doc => (
-                  <option key={doc.id} value={doc.id}>{doc.fullName || doc.login || 'N/A'}</option>
+                  <option key={doc.id} value={doc.id}>
+                    {doc.fullName || doc.login || 'N/A'}{doc.role?.name === 'Nurse' ? ' (Hamshira)' : ''}
+                  </option>
                 ))}
               </select>
             </div>
@@ -562,6 +564,100 @@ function VisitDetailPanel({
     }
   };
 
+  // Mavjud tashrifga xizmat qo'shish (faqat SCHEDULED / IN_PROGRESS)
+  const [serviceOptions, setServiceOptions] = useState<Service[]>([]);
+  const [newServiceId, setNewServiceId] = useState<string>('');
+  const [newServiceQty, setNewServiceQty] = useState<string>('1');
+  const [addingService, setAddingService] = useState(false);
+
+  useEffect(() => {
+    if (!canUpdate) return;
+    api.get<any>('/services?limit=100', true)
+      .then((res) => {
+        const list = Array.isArray(res?.data) ? res.data : [];
+        // Faqat faol xizmatlar — backend nofaol xizmatni rad etadi
+        setServiceOptions(list.filter((s: any) => !s.status || s.status === 'ACTIVE'));
+      })
+      .catch(() => setServiceOptions([]));
+  }, [canUpdate]);
+
+  const handleAddService = async () => {
+    if (!visit || !newServiceId) return;
+    const qty = parseInt(newServiceQty, 10);
+    if (!Number.isInteger(qty) || qty < 1 || qty > 100) {
+      toast.error("Soni 1 dan 100 gacha bo'lishi kerak");
+      return;
+    }
+    try {
+      setAddingService(true);
+      await visitsApi.addService(visit.id, { service_id: Number(newServiceId), quantity: qty });
+      toast.success("Xizmat qo'shildi");
+      setNewServiceId('');
+      setNewServiceQty('1');
+      await load();
+      onUpdated();
+    } catch (err: any) {
+      toast.error(getErrorMessage(err));
+    } finally {
+      setAddingService(false);
+    }
+  };
+
+  // Bekor qilingan / kelinmagan visit: to'langan pul avansga o'tgan — mijozga qaytarish
+  const [showRefund, setShowRefund] = useState(false);
+  const [refundMax, setRefundMax] = useState<number | null>(null);
+  const [refundAmount, setRefundAmount] = useState<number | ''>('');
+  const [refundNote, setRefundNote] = useState('');
+  const [refunding, setRefunding] = useState(false);
+
+  const openRefund = async () => {
+    if (!visit) return;
+    const visitPaid = Number(visit.paid_amount ?? 0);
+    let max = visitPaid;
+    try {
+      // Backend ham tekshiradi: qaytarish mijozning joriy avansidan oshmasin
+      const res = await clientsApi.getBalance(visit.client_id);
+      const balance = Number(res?.data?.balance ?? 0);
+      max = Math.min(visitPaid, Math.max(balance, 0));
+    } catch {
+      // balansni o'qish huquqi bo'lmasa — chegarani backend aytadi
+    }
+    setRefundMax(max);
+    setRefundAmount(max > 0 ? max : '');
+    setRefundNote('');
+    setShowRefund(true);
+  };
+
+  const handleRefund = async () => {
+    if (!visit || refunding) return;
+    const amount = Number(refundAmount);
+    if (!Number.isInteger(amount) || amount < 1) {
+      toast.error("Qaytarish summasini kiriting");
+      return;
+    }
+    if (refundMax !== null && amount > refundMax) {
+      toast.error(`Ko'pi bilan ${formatCurrency(refundMax)} qaytarish mumkin`);
+      return;
+    }
+    try {
+      setRefunding(true);
+      await paymentsApi.createPayment({
+        payment_type: 'OUTCOME',
+        amount,
+        visit_id: visit.id,
+        description: refundNote.trim() || `Bekor qilingan tashrif #${visit.id} — mijozga qaytarildi`,
+      });
+      toast.success(`${formatCurrency(amount)} mijozga qaytarildi`);
+      setShowRefund(false);
+      await load();
+      onUpdated();
+    } catch (err: any) {
+      toast.error(getErrorMessage(err));
+    } finally {
+      setRefunding(false);
+    }
+  };
+
   const handleRemoveService = async (visitServiceId: number) => {
     if (!visit) return;
     try {
@@ -681,9 +777,12 @@ function VisitDetailPanel({
               )}
 
               {/* Xizmatlar */}
-              {(visit.visit_services?.length ?? 0) > 0 && (
+              {((visit.visit_services?.length ?? 0) > 0 || canEditServices) && (
                 <div>
                   <p className="text-xs font-medium text-muted-foreground mb-2">Xizmatlar</p>
+                  {(visit.visit_services?.length ?? 0) === 0 && (
+                    <p className="text-xs text-muted-foreground mb-2">Hali xizmat qo'shilmagan</p>
+                  )}
                   <div className="space-y-1.5">
                     {visit.visit_services!.map(s => (
                       <div key={s.id} className="flex items-center justify-between py-1.5 px-3 bg-muted/30 rounded-lg text-xs">
@@ -705,6 +804,44 @@ function VisitDetailPanel({
                       </div>
                     ))}
                   </div>
+                  {canEditServices && (
+                    <div className="flex items-center gap-2 mt-2">
+                      <select
+                        aria-label="Qo'shiladigan xizmat"
+                        value={newServiceId}
+                        onChange={(e) => setNewServiceId(e.target.value)}
+                        disabled={addingService}
+                        className="flex-1 min-w-0 px-2 py-1.5 border border-border rounded-lg text-xs bg-background"
+                      >
+                        <option value="">Xizmat tanlang...</option>
+                        {serviceOptions.map((s) => (
+                          <option key={s.id} value={s.id}>
+                            {s.name} — {formatCurrency(Number(s.price))}
+                          </option>
+                        ))}
+                      </select>
+                      <input
+                        type="number"
+                        aria-label="Soni"
+                        title="Soni"
+                        min={1}
+                        max={100}
+                        value={newServiceQty}
+                        onChange={(e) => setNewServiceQty(e.target.value)}
+                        disabled={addingService}
+                        className="w-14 px-2 py-1.5 border border-border rounded-lg text-xs bg-background"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleAddService}
+                        disabled={!newServiceId || addingService}
+                        className="flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-medium bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
+                      >
+                        {addingService ? <Loader2 size={12} className="animate-spin" /> : <Plus size={12} />}
+                        Qo'shish
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -766,7 +903,7 @@ function VisitDetailPanel({
                     <div className="text-muted-foreground">{debt > 0 ? 'Qarz' : 'Qarz yo\'q'}</div>
                   </div>
                 </div>
-                {total > 0 && (
+                {total > 0 && !['CANCELLED', 'NO_SHOW'].includes(visit.status) && (
                   <div>
                     <div className="flex justify-between text-xs mb-1">
                       <span className="text-muted-foreground">To'lov holati</span>
@@ -780,6 +917,71 @@ function VisitDetailPanel({
                     </div>
                   </div>
                 )}
+
+                {/* Bekor qilingan / kelinmagan: to'lov avansga o'tgan */}
+                {['CANCELLED', 'NO_SHOW'].includes(visit.status) && paid > 0 && (
+                  <div className="rounded-lg bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 p-3 text-xs space-y-2">
+                    <p className="text-amber-800 dark:text-amber-300">
+                      To'langan <span className="font-semibold">{formatCurrency(paid)}</span> mijoz avansiga o'tdi.
+                      Uni boshqa tashrifga yo'naltirish yoki mijozga qaytarish mumkin.
+                    </p>
+                    {canCreatePayment && !showRefund && (
+                      <button
+                        type="button"
+                        onClick={openRefund}
+                        className="px-3 py-1.5 rounded-lg bg-white dark:bg-slate-800 border border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-300 font-medium hover:bg-amber-100 dark:hover:bg-amber-900/40"
+                      >
+                        Pulni qaytarish
+                      </button>
+                    )}
+                    {showRefund && (
+                      <div className="space-y-2">
+                        {refundMax !== null && (
+                          <p className="text-muted-foreground">
+                            {refundMax > 0
+                              ? <>Ko'pi bilan <span className="font-medium text-foreground">{formatCurrency(refundMax)}</span> qaytarish mumkin</>
+                              : "Qaytariladigan avans yo'q (mijozning boshqa tashriflarida qarzi bor)"}
+                          </p>
+                        )}
+                        <MoneyInput
+                          value={refundAmount}
+                          onChange={(v) => setRefundAmount(v)}
+                          placeholder="Summa (so'm)"
+                          disabled={refunding}
+                          className="w-full px-3 py-2 rounded-lg border border-border bg-background text-xs"
+                        />
+                        <input
+                          type="text"
+                          value={refundNote}
+                          onChange={(e) => setRefundNote(e.target.value)}
+                          placeholder="Izoh (ixtiyoriy)"
+                          maxLength={255}
+                          disabled={refunding}
+                          className="w-full px-3 py-2 rounded-lg border border-border bg-background text-xs"
+                        />
+                        <div className="flex gap-2">
+                          <button
+                            type="button"
+                            onClick={handleRefund}
+                            disabled={refunding || !refundAmount || refundMax === 0}
+                            className="flex-1 flex items-center justify-center gap-1 px-3 py-1.5 rounded-lg bg-red-600 text-white font-medium hover:bg-red-700 disabled:opacity-50"
+                          >
+                            {refunding && <Loader2 size={12} className="animate-spin" />}
+                            Qaytarishni tasdiqlash
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setShowRefund(false)}
+                            disabled={refunding}
+                            className="px-3 py-1.5 rounded-lg border border-border hover:bg-muted disabled:opacity-50"
+                          >
+                            Yopish
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
 
               {/* To'lovlar tarixi */}
@@ -790,7 +992,14 @@ function VisitDetailPanel({
                     {visit.payments!.map(p => (
                       <div key={p.id} className="flex items-center justify-between py-1.5 px-3 bg-muted/30 rounded-lg text-xs">
                         <div>
-                          <div className="font-medium">{formatCurrency(Number(p.amount))}</div>
+                          {p.payment_type === 'OUTCOME' ? (
+                            <div className="font-medium text-red-600">
+                              −{formatCurrency(Number(p.amount))}
+                              <span className="ml-1.5 text-[10px] font-normal text-red-500">Qaytarildi</span>
+                            </div>
+                          ) : (
+                            <div className="font-medium">{formatCurrency(Number(p.amount))}</div>
+                          )}
                           {p.description && <div className="text-muted-foreground">{p.description}</div>}
                         </div>
                         <div className="text-muted-foreground text-right">
@@ -1054,7 +1263,8 @@ export function VisitsPage() {
     return d;
   });
   const weekEndDate = weekDays[6];
-  const weekLabel = `${weekStart.toLocaleDateString('uz-UZ', { day: '2-digit', month: '2-digit' })} — ${weekEndDate.toLocaleDateString('uz-UZ', { day: '2-digit', month: '2-digit', year: 'numeric' })}`;
+  // Ikkala sana ham to'liq YYYY-MM-DD (jadvaldagi sanalar bilan bir xil; "12-07" kabi oy-kun chalkashligi yo'q)
+  const weekLabel = `${toLocalDateStr(weekStart)} — ${toLocalDateStr(weekEndDate)}`;
   const shiftWeek = (delta: number) => {
     setWeekStart(prev => {
       const d = new Date(prev);

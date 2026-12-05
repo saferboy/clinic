@@ -353,10 +353,10 @@ export function ReportsPage() {
           <ResponsiveContainer width="100%" height={Math.max(200, rankings.length * 40)}>
             <BarChart data={rankings} layout="vertical">
               <CartesianGrid strokeDasharray="3 3" />
-              <XAxis type="number" />
+              <XAxis type="number" allowDecimals={false} />
               <YAxis dataKey="doctorName" type="category" width={130} tick={{ fontSize: 11 }} />
               <Tooltip />
-              <Bar dataKey="visitCount" name="Tashriflar" fill="#3b82f6" radius={[0, 4, 4, 0]} />
+              <Bar dataKey="totalVisits" name="Tashriflar" fill="#3b82f6" radius={[0, 4, 4, 0]} />
             </BarChart>
           </ResponsiveContainer>
         </div>
@@ -373,7 +373,7 @@ export function ReportsPage() {
               <div className="grid grid-cols-3 gap-2 text-center">
                 <div>
                   <div className="text-xs text-muted-foreground">Tashriflar</div>
-                  <div className="font-semibold text-blue-600">{doc.visitCount}</div>
+                  <div className="font-semibold text-blue-600">{doc.totalVisits}</div>
                 </div>
                 <div>
                   <div className="text-xs text-muted-foreground">Daromad</div>
@@ -471,11 +471,11 @@ export function ReportsPage() {
   function renderClient() {
     const d = clientData;
     if (!d) return <Empty />;
-    const clients = d.data || [];
+    const clients = d.clients || [];
     return (
       <div className="space-y-4">
         <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-          <KpiCard label="Jami mijozlar" value={d.total || clients.length} color="blue" />
+          <KpiCard label="Davrda ro'yxatdan o'tgan" value={d.totalClients ?? clients.length} color="blue" />
           <KpiCard label="Ko'rsatilgan" value={clients.length} color="green" />
         </div>
         <div className="bg-white dark:bg-slate-800 rounded-2xl border border-border overflow-hidden">
@@ -494,12 +494,12 @@ export function ReportsPage() {
               <tbody>
                 {clients.map((c) => (
                   <tr key={c.clientId} className="border-b border-border last:border-0 hover:bg-muted/20">
-                    <td className="px-4 py-3 font-medium">{c.clientName}</td>
+                    <td className="px-4 py-3 font-medium">{c.fullName}</td>
                     <td className="px-4 py-3 text-muted-foreground">{c.phone}</td>
                     <td className="px-4 py-3 text-right">{c.totalVisits}</td>
                     <td className="px-4 py-3 text-right text-green-600">{fmtS(c.totalSpent)}</td>
-                    <td className={`px-4 py-3 text-right font-medium ${c.balance < 0 ? 'text-red-600' : 'text-green-600'}`}>
-                      {fmtS(c.balance)}
+                    <td className={`px-4 py-3 text-right font-medium ${c.balance < 0 ? 'text-red-600' : c.balance > 0 ? 'text-green-600' : 'text-muted-foreground'}`}>
+                      {c.balance < 0 ? '-' : ''}{fmtS(Math.abs(c.balance))}
                     </td>
                   </tr>
                 ))}

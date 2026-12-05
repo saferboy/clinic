@@ -2,7 +2,7 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import { BaseModal } from '../components/ui/BaseModal';
 import { PaginationBar } from '../components/ui/PaginationBar';
 import { formatCurrency, formatDate, formatTime } from '../utils/formatters';
-import { Plus, ArrowUpRight, ArrowDownRight, TrendingUp, Trash2, Search, Download } from 'lucide-react';
+import { Plus, ArrowUpRight, ArrowDownRight, TrendingUp, Trash2, Search, Download, Edit, FolderOpen } from 'lucide-react';
 import {
   BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Legend,
 } from 'recharts';
@@ -15,6 +15,7 @@ import {
   BackendClientPaid, BackendOtherPaid, OtherPaidGroup,
 } from '../api/payments.service';
 import { clientsApi } from '../api/clients.service';
+import { visitsApi } from '../api/visits.service';
 import { toast } from 'sonner';
 import { MoneyInput } from '../components/ui/MoneyInput';
 import { saveBlob } from '../api/client';
@@ -52,14 +53,90 @@ const getChartData = (payments: BackendPayment[]) => {
 };
 
 // ----------------------------------------------------------------
-// PaymentModal (umumiy to'lov)
+// ClientPicker — ism yoki telefon bo'yicha mijoz tanlash
+// ----------------------------------------------------------------
+type PickedClient = { id: number; full_name: string; phone: string };
+function ClientPicker({ value, onChange }: {
+  value: PickedClient | null;
+  onChange: (c: PickedClient | null) => void;
+}) {
+  const [clientSearch, setClientSearch] = useState(value?.full_name ?? '');
+  const [clientResults, setClientResults] = useState<PickedClient[]>([]);
+  const [searching, setSearching] = useState(false);
+  const searchRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const handleClientSearch = (val: string) => {
+    setClientSearch(val);
+    onChange(null);
+    if (searchRef.current) clearTimeout(searchRef.current);
+    if (!val.trim()) { setClientResults([]); return; }
+    searchRef.current = setTimeout(async () => {
+      setSearching(true);
+      try {
+        const term = val.trim();
+        let query: { phone?: string; full_name?: string; limit: number };
+        if (isPhoneQuery(term)) {
+          const phone = completePhoneOrNull(term);
+          if (!phone) { setClientResults([]); return; }
+          query = { phone, limit: 5 };
+        } else {
+          query = { full_name: term, limit: 5 };
+        }
+        const res = await clientsApi.search(query);
+        setClientResults(res.data || []);
+      } catch { setClientResults([]); }
+      finally { setSearching(false); }
+    }, 300);
+  };
+
+  const selectClient = (c: PickedClient) => {
+    onChange(c);
+    setClientSearch(c.full_name);
+    setClientResults([]);
+  };
+
+  return (
+    <div className="relative">
+      <label className="text-sm font-medium mb-1 block">Mijoz *</label>
+      <div className="relative">
+        <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" />
+        <input value={clientSearch} onChange={e => handleClientSearch(e.target.value)}
+          placeholder="Ism yoki to'liq telefon raqami..." className="w-full pl-9 pr-3 py-2 rounded-xl border border-border bg-background text-sm focus:outline-none focus:ring-2 focus:ring-blue-500" />
+      </div>
+      {(clientResults.length > 0 || searching) && (
+        <div className="absolute z-10 left-0 right-0 mt-1 bg-white dark:bg-slate-800 border border-border rounded-xl shadow-lg overflow-hidden">
+          {searching ? (
+            <div className="px-3 py-2 text-sm text-muted-foreground">Qidirilmoqda...</div>
+          ) : clientResults.map(c => (
+            <button key={c.id} type="button" onClick={() => selectClient(c)}
+              className="w-full text-left px-3 py-2 text-sm hover:bg-muted transition-colors border-b border-border last:border-0">
+              <div className="font-medium">{c.full_name}</div>
+              <div className="text-xs text-muted-foreground">{c.phone}</div>
+            </button>
+          ))}
+        </div>
+      )}
+      {value && (
+        <div className="mt-1 text-xs text-green-600">✓ Tanlandi: {value.full_name}</div>
+      )}
+    </div>
+  );
+}
+
+// ----------------------------------------------------------------
+// PaymentModal (umumiy to'lov) — tashrif to'lovi yoki qaytarish
 // ----------------------------------------------------------------
 interface PaymentForm {
   payment_type: BackendPaymentType;
   amount: string;
   description: string;
   payment_date: string;
+  client_id: number | null;
+  /** null — tashrifsiz (faqat Chiqim: avansdan qaytarish) */
+  visit_id: number | null;
 }
+type VisitOption = { id: number; visit_date: string; status: string; total: number; paid: number; debt: number };
+
 function PaymentModal({ onClose, onSave, saving }: {
   onClose: () => void;
   onSave: (form: PaymentForm) => Promise<void>;
@@ -67,30 +144,129 @@ function PaymentModal({ onClose, onSave, saving }: {
 }) {
   const today = localToday();
   const [form, setForm] = useState<PaymentForm>({
-    payment_type: 'INCOME', amount: '', description: '', payment_date: today,
+    payment_type: 'INCOME', amount: '', description: '', payment_date: today, client_id: null, visit_id: null,
   });
+  const [client, setClient] = useState<PickedClient | null>(null);
+  const [visits, setVisits] = useState<VisitOption[]>([]);
+  const [advance, setAdvance] = useState<number | null>(null);
+  const [loadingVisits, setLoadingVisits] = useState(false);
+
+  // Mijoz tanlanganda — uning tashriflari va avansi
+  useEffect(() => {
+    setVisits([]);
+    setAdvance(null);
+    setForm(f => ({ ...f, client_id: client?.id ?? null, visit_id: null, amount: '' }));
+    if (!client) return;
+    let cancelled = false;
+    setLoadingVisits(true);
+    Promise.allSettled([
+      visitsApi.findMany({ client_id: client.id, limit: 100 }),
+      clientsApi.getBalance(client.id),
+    ]).then(([vRes, bRes]) => {
+      if (cancelled) return;
+      if (vRes.status === 'fulfilled') {
+        const list = Array.isArray(vRes.value?.data) ? vRes.value.data : [];
+        setVisits(list.map((v: any) => ({
+          id: v.id,
+          visit_date: v.visit_date,
+          status: v.status,
+          total: Number(v.total_amount ?? 0),
+          paid: Number(v.paid_amount ?? 0),
+          debt: Number(v.debt_amount ?? 0),
+        })));
+      }
+      if (bRes.status === 'fulfilled') setAdvance(Math.max(Number(bRes.value?.data?.balance ?? 0), 0));
+    }).finally(() => { if (!cancelled) setLoadingVisits(false); });
+    return () => { cancelled = true; };
+  }, [client]);
+
+  const isIncome = form.payment_type === 'INCOME';
+  const NON_BILLABLE = ['CANCELLED', 'NO_SHOW'];
+  // Kirim — faqat qarzi bor (hisobga olinadigan) tashriflar; Chiqim — puli bor tashriflar
+  const visitOptions = isIncome
+    ? visits.filter(v => !NON_BILLABLE.includes(v.status) && v.debt > 0)
+    : visits.filter(v => v.paid > 0);
+  const selectedVisit = visits.find(v => v.id === form.visit_id) ?? null;
+
+  // Tanlangan holat bo'yicha eng ko'p summa
+  const maxAmount: number | null = isIncome
+    ? (selectedVisit ? selectedVisit.debt : null)
+    : selectedVisit
+      ? (NON_BILLABLE.includes(selectedVisit.status) && advance !== null ? Math.min(selectedVisit.paid, advance) : selectedVisit.paid)
+      : advance;
+
+  const pickVisit = (val: string) => {
+    const id = val === '' ? null : Number(val);
+    const v = visits.find(x => x.id === id);
+    let amount = '';
+    if (v && isIncome) amount = String(v.debt);
+    setForm(f => ({ ...f, visit_id: id, amount }));
+  };
+
+  const changeType = (t: BackendPaymentType) => setForm(f => ({ ...f, payment_type: t, visit_id: null, amount: '' }));
+
+  const amountNum = Number(form.amount);
+  const canSave = !!form.client_id
+    && (isIncome ? !!form.visit_id : true)
+    && !!form.amount && amountNum >= 1
+    && (maxAmount === null || amountNum <= maxAmount);
+
+  const visitLabel = (v: VisitOption) =>
+    `#${v.id} · ${formatDate(v.visit_date)} · ` +
+    (isIncome ? `qarz ${formatCurrency(v.debt)}` : `to'langan ${formatCurrency(v.paid)}${NON_BILLABLE.includes(v.status) ? ' (bekor qilingan)' : ''}`);
+
   return (
     <BaseModal title="Yangi to'lov" onClose={onClose} size="md" footer={
       <>
         <button onClick={onClose} disabled={saving} className="flex-1 py-2.5 border border-border rounded-xl text-sm hover:bg-muted transition-colors disabled:opacity-50">Bekor qilish</button>
-        <button onClick={() => form.amount && Number(form.amount) >= 1 && onSave(form)} disabled={saving || !form.amount || Number(form.amount) < 1} className="flex-1 py-2.5 bg-blue-600 text-white rounded-xl text-sm hover:bg-blue-700 transition-colors font-medium disabled:opacity-50">
+        <button onClick={() => canSave && onSave(form)} disabled={saving || !canSave} className="flex-1 py-2.5 bg-blue-600 text-white rounded-xl text-sm hover:bg-blue-700 transition-colors font-medium disabled:opacity-50">
           {saving ? 'Saqlanmoqda...' : 'Saqlash'}
         </button>
       </>
     }>
       <div>
         <label className="text-sm font-medium mb-1 block">Yo'nalish *</label>
-        <select value={form.payment_type} onChange={e => setForm({ ...form, payment_type: e.target.value as BackendPaymentType })}
+        <select value={form.payment_type} onChange={e => changeType(e.target.value as BackendPaymentType)}
           className="w-full px-3 py-2 rounded-xl border border-border bg-background text-sm focus:outline-none focus:ring-2 focus:ring-blue-500">
-          <option value="INCOME">Kirim</option>
-          <option value="OUTCOME">Chiqim</option>
+          <option value="INCOME">Kirim (tashrif qarziga to'lov)</option>
+          <option value="OUTCOME">Chiqim (mijozga qaytarish)</option>
         </select>
+        {isIncome && (
+          <p className="mt-1 text-xs text-muted-foreground">
+            Avans qabul qilish uchun "Mijoz to'lovlari", boshqa kirim uchun "Boshqa to'lovlar" bo'limidan foydalaning.
+          </p>
+        )}
       </div>
+      <ClientPicker value={client} onChange={setClient} />
+      {client && (
+        <div>
+          <label className="text-sm font-medium mb-1 block">Tashrif {isIncome && '*'}</label>
+          <select value={form.visit_id ?? ''} onChange={e => pickVisit(e.target.value)} disabled={loadingVisits}
+            className="w-full px-3 py-2 rounded-xl border border-border bg-background text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-50">
+            {loadingVisits ? (
+              <option value="">Yuklanmoqda...</option>
+            ) : isIncome ? (
+              <option value="">{visitOptions.length ? 'Tashrifni tanlang...' : "Qarzi bor tashrif yo'q"}</option>
+            ) : (
+              <option value="">Tashrifsiz — avansdan qaytarish</option>
+            )}
+            {visitOptions.map(v => <option key={v.id} value={v.id}>{visitLabel(v)}</option>)}
+          </select>
+          {!isIncome && advance !== null && (
+            <p className="mt-1 text-xs text-muted-foreground">Mijoz avansi: {formatCurrency(advance)}</p>
+          )}
+        </div>
+      )}
       <div className="grid grid-cols-2 gap-3">
         <div>
           <label className="text-sm font-medium mb-1 block">Summa *</label>
           <MoneyInput value={form.amount} onChange={v => setForm({ ...form, amount: v === '' ? '' : String(v) })}
             className="w-full px-3 py-2 rounded-xl border border-border bg-background text-sm focus:outline-none focus:ring-2 focus:ring-blue-500" placeholder="0" />
+          {maxAmount !== null && (
+            <p className={`mt-1 text-xs ${form.amount && amountNum > maxAmount ? 'text-red-600' : 'text-muted-foreground'}`}>
+              Ko'pi bilan {formatCurrency(maxAmount)}
+            </p>
+          )}
         </div>
         <div>
           <label className="text-sm font-medium mb-1 block">Sana</label>
@@ -126,39 +302,10 @@ function ClientPaidModal({ onClose, onSave, saving }: {
   const [form, setForm] = useState<ClientPaidForm>({
     client_id: null, clientName: '', amount: '', description: '', payment_date: today,
   });
-  const [clientSearch, setClientSearch] = useState('');
-  const [clientResults, setClientResults] = useState<{ id: number; full_name: string; phone: string }[]>([]);
-  const [searching, setSearching] = useState(false);
-  const searchRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  const handleClientSearch = (val: string) => {
-    setClientSearch(val);
-    setForm(f => ({ ...f, client_id: null, clientName: val }));
-    if (searchRef.current) clearTimeout(searchRef.current);
-    if (!val.trim()) { setClientResults([]); return; }
-    searchRef.current = setTimeout(async () => {
-      setSearching(true);
-      try {
-        const term = val.trim();
-        let query: { phone?: string; full_name?: string; limit: number };
-        if (isPhoneQuery(term)) {
-          const phone = completePhoneOrNull(term);
-          if (!phone) { setClientResults([]); return; }
-          query = { phone, limit: 5 };
-        } else {
-          query = { full_name: term, limit: 5 };
-        }
-        const res = await clientsApi.search(query);
-        setClientResults(res.data || []);
-      } catch { setClientResults([]); }
-      finally { setSearching(false); }
-    }, 300);
-  };
-
-  const selectClient = (c: { id: number; full_name: string; phone: string }) => {
-    setForm(f => ({ ...f, client_id: c.id, clientName: c.full_name }));
-    setClientSearch(c.full_name);
-    setClientResults([]);
+  const [client, setClient] = useState<PickedClient | null>(null);
+  const pickClient = (c: PickedClient | null) => {
+    setClient(c);
+    setForm(f => ({ ...f, client_id: c?.id ?? null, clientName: c?.full_name ?? '' }));
   };
 
   const canSave = form.client_id && form.amount && Number(form.amount) >= 1;
@@ -171,30 +318,7 @@ function ClientPaidModal({ onClose, onSave, saving }: {
         </button>
       </>
     }>
-      <div className="relative">
-        <label className="text-sm font-medium mb-1 block">Mijoz *</label>
-        <div className="relative">
-          <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" />
-          <input value={clientSearch} onChange={e => handleClientSearch(e.target.value)}
-            placeholder="Ism yoki to'liq telefon raqami..." className="w-full pl-9 pr-3 py-2 rounded-xl border border-border bg-background text-sm focus:outline-none focus:ring-2 focus:ring-blue-500" />
-        </div>
-        {(clientResults.length > 0 || searching) && (
-          <div className="absolute z-10 left-0 right-0 mt-1 bg-white dark:bg-slate-800 border border-border rounded-xl shadow-lg overflow-hidden">
-            {searching ? (
-              <div className="px-3 py-2 text-sm text-muted-foreground">Qidirilmoqda...</div>
-            ) : clientResults.map(c => (
-              <button key={c.id} type="button" onClick={() => selectClient(c)}
-                className="w-full text-left px-3 py-2 text-sm hover:bg-muted transition-colors border-b border-border last:border-0">
-                <div className="font-medium">{c.full_name}</div>
-                <div className="text-xs text-muted-foreground">{c.phone}</div>
-              </button>
-            ))}
-          </div>
-        )}
-        {form.client_id && (
-          <div className="mt-1 text-xs text-green-600">✓ Tanlandi: {form.clientName}</div>
-        )}
-      </div>
+      <ClientPicker value={client} onChange={pickClient} />
       <div className="grid grid-cols-2 gap-3">
         <div>
           <label className="text-sm font-medium mb-1 block">Summa *</label>
@@ -288,6 +412,143 @@ function OtherPaidModal({ groups, onClose, onSave, saving }: {
 // ----------------------------------------------------------------
 // Main Page
 // ----------------------------------------------------------------
+// ----------------------------------------------------------------
+// OtherPaidGroupsModal — "Boshqa to'lovlar" guruhlari (qo'shish / tahrirlash / o'chirish)
+// ----------------------------------------------------------------
+function OtherPaidGroupsModal({ groups, canCreate, canUpdate, canDelete, onClose, onChanged }: {
+  groups: OtherPaidGroup[];
+  canCreate: boolean;
+  canUpdate: boolean;
+  canDelete: boolean;
+  onClose: () => void;
+  onChanged: () => Promise<void>;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [newName, setNewName] = useState('');
+  const [newDesc, setNewDesc] = useState('');
+  const [editId, setEditId] = useState<number | null>(null);
+  const [editName, setEditName] = useState('');
+  const [editDesc, setEditDesc] = useState('');
+  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
+
+  const inputCls = 'w-full px-3 py-2 rounded-xl border border-border bg-background text-sm focus:outline-none focus:ring-2 focus:ring-blue-500';
+
+  const run = async (fn: () => Promise<unknown>, okMsg: string) => {
+    if (busy) return false;
+    setBusy(true);
+    try {
+      await fn();
+      toast.success(okMsg);
+      await onChanged();
+      return true;
+    } catch (err) {
+      toast.error(getErrorMessage(err));
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleAdd = async () => {
+    const name = newName.trim();
+    if (name.length < 2) { toast.error("Guruh nomi kamida 2 belgi bo'lishi kerak"); return; }
+    const ok = await run(
+      () => paymentsApi.createOtherPaidGroup({ name, description: newDesc.trim() || undefined }),
+      "Guruh qo'shildi",
+    );
+    if (ok) { setNewName(''); setNewDesc(''); }
+  };
+
+  const handleUpdate = async (id: number) => {
+    const name = editName.trim();
+    if (name.length < 2) { toast.error("Guruh nomi kamida 2 belgi bo'lishi kerak"); return; }
+    const ok = await run(
+      () => paymentsApi.updateOtherPaidGroup(id, { name, description: editDesc.trim() }),
+      'Guruh yangilandi',
+    );
+    if (ok) setEditId(null);
+  };
+
+  const handleDelete = async (id: number) => {
+    await run(() => paymentsApi.deleteOtherPaidGroup(id), "Guruh o'chirildi");
+    // Muvaffaqiyatli bo'lsa ham, rad etilsa ham (masalan guruhda to'lov bor) — tasdiq yopiladi
+    setConfirmDeleteId(null);
+  };
+
+  return (
+    <BaseModal title="Boshqa to'lovlar guruhlari" onClose={onClose} size="md" scrollable>
+      {groups.length === 0 ? (
+        <div className="text-center py-6 text-sm text-muted-foreground">Guruhlar yo'q</div>
+      ) : (
+        <div className="space-y-1.5">
+          {groups.map(g => (
+            <div key={g.id} className="flex items-center gap-2 px-3 py-2 bg-muted/30 rounded-lg text-sm">
+              {editId === g.id ? (
+                <div className="flex-1 space-y-1.5">
+                  <input value={editName} onChange={e => setEditName(e.target.value)} maxLength={100}
+                    aria-label="Guruh nomi" className={inputCls} />
+                  <input value={editDesc} onChange={e => setEditDesc(e.target.value)}
+                    aria-label="Tavsif" placeholder="Tavsif (ixtiyoriy)" className={inputCls} />
+                  <div className="flex gap-2 justify-end">
+                    <button onClick={() => setEditId(null)} disabled={busy}
+                      className="px-3 py-1 rounded-lg border border-border text-xs hover:bg-muted disabled:opacity-50">Bekor</button>
+                    <button onClick={() => handleUpdate(g.id)} disabled={busy}
+                      className="px-3 py-1 rounded-lg bg-blue-600 text-white text-xs hover:bg-blue-700 disabled:opacity-50">Saqlash</button>
+                  </div>
+                </div>
+              ) : (
+                <>
+                  <div className="flex-1 min-w-0">
+                    <div className="font-medium truncate">{g.name}</div>
+                    {g.description && <div className="text-xs text-muted-foreground truncate">{g.description}</div>}
+                  </div>
+                  {confirmDeleteId === g.id ? (
+                    <>
+                      <span className="text-xs text-red-600 font-medium">O'chirilsinmi?</span>
+                      <button onClick={() => handleDelete(g.id)} disabled={busy}
+                        className="px-2.5 py-1 rounded-lg bg-red-600 text-white text-xs hover:bg-red-700 disabled:opacity-50">Ha</button>
+                      <button onClick={() => setConfirmDeleteId(null)} disabled={busy}
+                        className="px-2.5 py-1 rounded-lg border border-border text-xs hover:bg-muted disabled:opacity-50">Yo'q</button>
+                    </>
+                  ) : (
+                    <>
+                      {canUpdate && (
+                        <button title="Tahrirlash" disabled={busy}
+                          onClick={() => { setConfirmDeleteId(null); setEditId(g.id); setEditName(g.name); setEditDesc(g.description ?? ''); }}
+                          className="p-1.5 rounded-lg hover:bg-muted text-muted-foreground disabled:opacity-50"><Edit size={14} /></button>
+                      )}
+                      {canDelete && (
+                        <button title="O'chirish" disabled={busy}
+                          onClick={() => { setEditId(null); setConfirmDeleteId(g.id); }}
+                          className="p-1.5 rounded-lg hover:bg-red-50 text-red-500 disabled:opacity-50"><Trash2 size={14} /></button>
+                      )}
+                    </>
+                  )}
+                </>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {canCreate && (
+        <div className="border-t border-border pt-4 space-y-2">
+          <p className="text-sm font-medium">Yangi guruh</p>
+          <input value={newName} onChange={e => setNewName(e.target.value)} maxLength={100}
+            placeholder="Nomi, masalan: Kommunal to'lovlar" aria-label="Yangi guruh nomi" className={inputCls}
+            onKeyDown={e => { if (e.key === 'Enter') handleAdd(); }} />
+          <input value={newDesc} onChange={e => setNewDesc(e.target.value)}
+            placeholder="Tavsif (ixtiyoriy)" aria-label="Yangi guruh tavsifi" className={inputCls} />
+          <button onClick={handleAdd} disabled={busy || newName.trim().length < 2}
+            className="w-full flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 text-white text-sm hover:bg-blue-700 disabled:opacity-50">
+            <Plus size={14} /> Qo'shish
+          </button>
+        </div>
+      )}
+    </BaseModal>
+  );
+}
+
 export function PaymentsPage() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('payments');
   const [summary, setSummary] = useState<PaymentSummary | null>(null);
@@ -331,7 +592,7 @@ export function PaymentsPage() {
   const [deleteTarget, setDeleteTarget] = useState<{ tab: ActiveTab; id: number } | null>(null);
   const [deleting, setDeleting] = useState(false);
 
-  const { canCreate, canDelete } = usePermissions('payment');
+  const { canCreate, canUpdate, canDelete } = usePermissions('payment');
   const [exporting, setExporting] = useState(false);
 
   // Summary — faol tabdagi sana filtrlari bilan
@@ -364,10 +625,15 @@ export function PaymentsPage() {
     }
   };
 
-  // Load groups (once)
-  useEffect(() => {
-    paymentsApi.getOtherPaidGroups().then(res => { if (res.success) setGroups(res.data); }).catch(() => {});
+  // Guruhlar — sahifa ochilganda va guruhlar oynasida o'zgartirilganda
+  const [showGroups, setShowGroups] = useState(false);
+  const loadGroups = useCallback(async () => {
+    try {
+      const res = await paymentsApi.getOtherPaidGroups();
+      if (res.success) setGroups(res.data);
+    } catch { /* ro'yxat bo'sh qoladi */ }
   }, []);
+  useEffect(() => { loadGroups(); }, [loadGroups]);
 
   // ---- Payments ----
   const loadPayments = useCallback(async () => {
@@ -477,6 +743,8 @@ export function PaymentsPage() {
         amount: Number(form.amount),
         description: form.description || undefined,
         payment_date: form.payment_date ? localDateToIso(form.payment_date) : undefined,
+        // visit tanlangan bo'lsa mijoz visitdan olinadi; tashrifsiz chiqim — mijoz avansidan
+        ...(form.visit_id ? { visit_id: form.visit_id } : { client_id: form.client_id ?? undefined }),
       });
       toast.success("To'lov qo'shildi");
       setShowModal(false);
@@ -657,6 +925,13 @@ export function PaymentsPage() {
                 className="flex items-center gap-1.5 px-3 py-1.5 bg-green-600 text-white rounded-lg text-sm hover:bg-green-700 transition-colors font-medium disabled:opacity-50">
                 <Download size={14} />
                 Excel
+              </button>
+            )}
+            {activeTab === 'other-paid' && (
+              <button onClick={() => setShowGroups(true)}
+                className="flex items-center gap-1.5 px-3 py-1.5 border border-border rounded-lg text-sm hover:bg-muted transition-colors font-medium">
+                <FolderOpen size={14} />
+                Guruhlar
               </button>
             )}
             {canCreate && (
@@ -897,6 +1172,17 @@ export function PaymentsPage() {
       {showModal && activeTab === 'client-paid' && (
         <ClientPaidModal onClose={() => setShowModal(false)} onSave={handleClientPaidSave} saving={saving} />
       )}
+      {showGroups && (
+        <OtherPaidGroupsModal
+          groups={groups}
+          canCreate={canCreate}
+          canUpdate={canUpdate}
+          canDelete={canDelete}
+          onClose={() => setShowGroups(false)}
+          onChanged={async () => { await loadGroups(); loadOtherPaid(); }}
+        />
+      )}
+
       {showModal && activeTab === 'other-paid' && (
         <OtherPaidModal groups={groups} onClose={() => setShowModal(false)} onSave={handleOtherPaidSave} saving={saving} />
       )}

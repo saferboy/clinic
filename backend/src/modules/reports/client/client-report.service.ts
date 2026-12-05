@@ -328,11 +328,27 @@ export class ClientReportService {
           select: { visit_date: true },
         },
       },
+      orderBy: { created_at: 'desc' },
       skip: (page - 1) * limit,
       take: limit,
     });
 
     const totalClients = await this.prisma.client.count({ where });
+
+    // Davrdagi sarflagan summa — faqat hisobga olinadigan (CANCELLED/NO_SHOW emas) visitlar
+    const spentRows = clients.length
+      ? await this.prisma.visit.groupBy({
+          by: ['client_id'],
+          where: {
+            client_id: { in: clients.map((c) => c.id) },
+            deleted_at: null,
+            status: { notIn: NON_BILLABLE_STATUSES },
+            visit_date: { gte: startDate, lt: endDate },
+          },
+          _sum: { total_amount: true },
+        })
+      : [];
+    const spentByClient = new Map(spentRows.map((r) => [r.client_id, r._sum.total_amount?.toNumber() ?? 0]));
 
     return {
       period: { from: startDate, to: endDate },
@@ -346,6 +362,10 @@ export class ClientReportService {
         group: c.group?.name || null,
         source: c.source?.name || null,
         totalVisits: c._count.visits,
+        totalSpent: spentByClient.get(c.id) ?? 0,
+        // > 0 — avans, < 0 — qarz
+        balance: Number(c.balance),
+        status: c.status,
         lastVisitDate: c.visits[0]?.visit_date || null,
         registeredAt: c.created_at,
       })),

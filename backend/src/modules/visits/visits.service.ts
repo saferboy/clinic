@@ -228,6 +228,12 @@ export class VisitsService {
         orderBy,
         select: {
           ...visitSelect,
+          // Ro'yxatdagi "Xizmatlar" ustuni uchun (nomlar)
+          visit_services: {
+            where: { deleted_at: null },
+            select: { id: true, service: { select: { id: true, name: true } } },
+            orderBy: { id: 'asc' },
+          },
           _count: {
             select: {
               visit_services: { where: { deleted_at: null } },

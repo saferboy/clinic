@@ -19,7 +19,10 @@ export interface DashboardAlerts {
   scheduledVisits: number;
   debtClients: number;
   availableRooms: number;
+  /** Yakunlangan (COMPLETED), qarzi bor — zudlik bilan undirish kerak */
   pendingPayments: number;
+  /** Kutilmoqda / jarayonda, qarzi bor — to'lov kutilmoqda */
+  upcomingPayments?: number;
 }
 
 export interface VisitTrendPoint {

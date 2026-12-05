@@ -38,6 +38,8 @@ export function ServiceRatesModal({ service, canEdit, onClose, onChanged }: {
   const [newRate, setNewRate] = useState<{ user_id: string; type: ServiceUserRateType; value: number | '' }>({ user_id: '', type: 'PERCENT', value: '' });
   const [editId, setEditId] = useState<number | null>(null);
   const [editForm, setEditForm] = useState<{ type: ServiceUserRateType; value: number | '' }>({ type: 'PERCENT', value: '' });
+  // O'chirishni tasdiqlash — qatorning o'zida (modal ichida ikkinchi modal ochmaslik uchun)
+  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -108,6 +110,7 @@ export function ServiceRatesModal({ service, canEdit, onClose, onChanged }: {
     try {
       setSaving(true);
       await serviceUsersApi.remove(id);
+      setConfirmDeleteId(null);
       toast.success("Stavka o'chirildi");
       await load();
       onChanged?.();
@@ -149,14 +152,24 @@ export function ServiceRatesModal({ service, canEdit, onClose, onChanged }: {
                   <button onClick={() => handleUpdate(r.id)} disabled={saving} className="p-1.5 rounded-lg hover:bg-green-50 text-green-600 disabled:opacity-50" title="Saqlash"><Check size={14} /></button>
                   <button onClick={() => setEditId(null)} className="p-1.5 rounded-lg hover:bg-muted text-muted-foreground" title="Bekor"><X size={14} /></button>
                 </>
+              ) : confirmDeleteId === r.id ? (
+                <>
+                  <span className="text-xs text-red-600 font-medium">O'chirilsinmi?</span>
+                  <button onClick={() => handleDelete(r.id)} disabled={saving}
+                    className="px-2.5 py-1 rounded-lg bg-red-600 text-white text-xs hover:bg-red-700 disabled:opacity-50 flex items-center gap-1">
+                    {saving && <Loader2 size={12} className="animate-spin" />}Ha
+                  </button>
+                  <button onClick={() => setConfirmDeleteId(null)} disabled={saving}
+                    className="px-2.5 py-1 rounded-lg border border-border text-xs hover:bg-muted disabled:opacity-50">Yo'q</button>
+                </>
               ) : (
                 <>
                   <span className="font-semibold"><RateValue type={r.type} value={r.value} /></span>
                   {canEdit && (
                     <>
-                      <button onClick={() => { setEditId(r.id); setEditForm({ type: r.type, value: Math.round(Number(r.value)) }); }}
+                      <button onClick={() => { setConfirmDeleteId(null); setEditId(r.id); setEditForm({ type: r.type, value: Math.round(Number(r.value)) }); }}
                         className="p-1.5 rounded-lg hover:bg-muted text-muted-foreground" title="Tahrirlash"><Edit size={14} /></button>
-                      <button onClick={() => handleDelete(r.id)} disabled={saving}
+                      <button onClick={() => { setEditId(null); setConfirmDeleteId(r.id); }} disabled={saving}
                         className="p-1.5 rounded-lg hover:bg-red-50 text-red-500 disabled:opacity-50" title="O'chirish"><Trash2 size={14} /></button>
                     </>
                   )}
@@ -172,8 +185,12 @@ export function ServiceRatesModal({ service, canEdit, onClose, onChanged }: {
           <p className="text-sm font-medium">Yangi stavka</p>
           <div className="grid grid-cols-1 sm:grid-cols-[1fr_120px_140px_auto] gap-2">
             <select value={newRate.user_id} onChange={e => setNewRate({ ...newRate, user_id: e.target.value })} className={inputCls}>
-              <option value="">— Shifokor —</option>
-              {availableDoctors.map(d => <option key={d.id} value={d.id}>{d.fullName || d.login}</option>)}
+              <option value="">— Shifokor / hamshira —</option>
+              {availableDoctors.map(d => (
+                <option key={d.id} value={d.id}>
+                  {d.fullName || d.login}{d.role?.name === 'Nurse' ? ' (Hamshira)' : ''}
+                </option>
+              ))}
             </select>
             <select value={newRate.type} onChange={e => setNewRate({ ...newRate, type: e.target.value as ServiceUserRateType })} className={inputCls}>
               <option value="PERCENT">Foiz (%)</option>

@@ -6,6 +6,7 @@ import * as ExcelJS from 'exceljs';
 import { NON_BILLABLE_STATUSES } from '../../../common/finance/visit-finance';
 import {
   billableVisitWhere,
+  computeCashFlow,
   computeCommissions,
   computeRoomUsage,
   money,
@@ -157,6 +158,9 @@ export class MonthlyReportService {
     const startDate = new Date(year, month - 1, 1);
     const endDate = new Date(year, month, 0, 23, 59, 59, 999);
     const daysInMonth = endDate.getDate();
+    // Joriy oy uchun "kun boshiga" o'rtacha — faqat o'tgan kunlarga bo'linadi (aks holda oy boshida juda past chiqadi)
+    const isCurrentMonth = year === now.getFullYear() && month === now.getMonth() + 1;
+    const elapsedDays = isCurrentMonth ? now.getDate() : daysInMonth;
 
     const [
       visitStats,
@@ -167,7 +171,7 @@ export class MonthlyReportService {
       serviceStats,
       debtStats,
     ] = await Promise.all([
-      this.getMonthlyVisitStats(startDate, endDate, daysInMonth),
+      this.getMonthlyVisitStats(startDate, endDate, elapsedDays),
       this.getMonthlyFinancialStats(startDate, endDate),
       this.getMonthlyDoctorLoadStats(startDate, endDate),
       this.getMonthlyRoomOccupancyStats(startDate, endDate, daysInMonth),
@@ -262,31 +266,8 @@ export class MonthlyReportService {
     startDate: Date,
     endDate: Date,
   ): Promise<MonthlyFinancialStats> {
-    const paymentStats = await this.prisma.payment.aggregate({
-      where: {
-        payment_date: { gte: startDate, lt: endDate },
-        payment_type: 'INCOME',
-        deleted_at: null,
-      },
-      _sum: { amount: true },
-    });
-
-    const prepaidStats = await this.prisma.clientPaid.aggregate({
-      where: {
-        payment_date: { gte: startDate, lt: endDate },
-        deleted_at: null,
-      },
-      _sum: { amount: true },
-    });
-
-    const outcomeStats = await this.prisma.otherPaid.aggregate({
-      where: {
-        payment_date: { gte: startDate, lt: endDate },
-        type: 'OUTCOME',
-        deleted_at: null,
-      },
-      _sum: { amount: true },
-    });
+    // Kirim/chiqim — To'lovlar sahifasi bilan bir xil formula (boshqa kirimlar va qaytarishlar ham hisobda)
+    const cash = await computeCashFlow(this.prisma, { gte: startDate, lt: endDate });
 
     // CANCELLED/NO_SHOW visitlar summasi va qarzi hisobga olinmaydi (to'lovi avansga o'tadi)
     const visitStats = await this.prisma.visit.aggregate({
@@ -301,12 +282,10 @@ export class MonthlyReportService {
       _count: { id: true },
     });
 
-    const totalIncome =
-      (paymentStats._sum.amount?.toNumber() || 0) +
-      (prepaidStats._sum.amount?.toNumber() || 0);
-    const totalPayment = paymentStats._sum.amount?.toNumber() || 0;
-    const totalPrepaid = prepaidStats._sum.amount?.toNumber() || 0;
-    const totalOutcome = outcomeStats._sum.amount?.toNumber() || 0;
+    const totalIncome = cash.totalIncome;
+    const totalPayment = cash.paymentIncome;
+    const totalPrepaid = cash.prepaidIncome;
+    const totalOutcome = cash.totalOutcome;
     const averageCheck =
       visitStats._count.id > 0
         ? Math.round(
