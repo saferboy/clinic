@@ -713,6 +713,10 @@ export class ClientsService {
     if (query.full_name) {
       where.full_name = { contains: query.full_name, mode: 'insensitive' };
     }
+    if (query.phone) {
+      const digits = String(query.phone).replace(/\D/g, '');
+      if (digits) where.phone = { contains: digits };
+    }
 
     const clients = await this.prisma.client.findMany({
       where,

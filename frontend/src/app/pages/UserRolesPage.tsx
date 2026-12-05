@@ -353,6 +353,7 @@ function RoleModal({
   };
 
   const togglePerm = (resource: string, action: string) => {
+    if (isAll) return; // "Barcha huquqlar" yoqilganda alohida ruxsatlar o'zgartirilmaydi
     const cur = (form.permissions as any) || {};
     const res = cur[resource] || { create: false, read: false, update: false, delete: false };
     setForm(prev => ({
@@ -362,6 +363,7 @@ function RoleModal({
   };
 
   const toggleRow = (resource: string) => {
+    if (isAll) return;
     const cur = (form.permissions as any) || {};
     const allTrue = ACTIONS.every(a => cur[resource]?.[a.key] === true);
     setForm(prev => ({
@@ -493,7 +495,8 @@ function RoleModal({
                               type="checkbox"
                               checked={getPerm(res.key, a.key)}
                               onChange={() => togglePerm(res.key, a.key)}
-                              className="w-4 h-4 rounded cursor-pointer accent-blue-600"
+                              disabled={isAll}
+                              className="w-4 h-4 rounded cursor-pointer accent-blue-600 disabled:cursor-not-allowed disabled:opacity-60"
                             />
                           </td>
                         ))}
@@ -502,7 +505,8 @@ function RoleModal({
                             type="checkbox"
                             checked={rowAll}
                             onChange={() => toggleRow(res.key)}
-                            className="w-4 h-4 rounded cursor-pointer accent-purple-600"
+                            disabled={isAll}
+                            className="w-4 h-4 rounded cursor-pointer accent-purple-600 disabled:cursor-not-allowed disabled:opacity-60"
                           />
                         </td>
                       </tr>

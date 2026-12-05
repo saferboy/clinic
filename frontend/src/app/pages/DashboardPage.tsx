@@ -132,7 +132,8 @@ export function DashboardPage() {
 
     setExtraStats({
       services: servicesRes?.pagination?.total ?? 0,
-      departments: deptsRes?.pagination?.total ?? 0,
+      // /departments javobi { data: { data, pagination } } ko'rinishida keladi
+      departments: deptsRes?.pagination?.total ?? deptsRes?.data?.pagination?.total ?? 0,
     });
 
     // 403 (ruxsat yo'q) xatolarini jim o'tkazamiz; boshqa xatolar haqida bitta xabar
@@ -284,12 +285,14 @@ export function DashboardPage() {
               <LineChart data={trendData}>
                 <CartesianGrid strokeDasharray="3 3" stroke="#f0f0f0" />
                 <XAxis dataKey="date" tick={{ fontSize: 10 }} interval={Math.floor(trendData.length / 8)} />
-                <YAxis tick={{ fontSize: 10 }} />
-                <Tooltip formatter={(val: number, name: string) =>
-                  name === 'daromad' ? [`${val}K so'm`, 'Daromad'] : [val, 'Tashriflar']
+                {/* Tashriflar soni va daromad (ming so'm) turli masshtabda — alohida o'qlar */}
+                <YAxis yAxisId="count" tick={{ fontSize: 10 }} allowDecimals={false} />
+                <YAxis yAxisId="revenue" orientation="right" tick={{ fontSize: 10 }} />
+                <Tooltip formatter={(val: number, _name: string, item: any) =>
+                  item?.dataKey === 'daromad' ? [`${val}K so'm`, 'Daromad'] : [val, 'Tashriflar']
                 } />
-                <Line type="monotone" dataKey="tashriflar" stroke="#3b82f6" strokeWidth={2} dot={false} name="Tashriflar" />
-                <Line type="monotone" dataKey="daromad" stroke="#10b981" strokeWidth={2} dot={false} name="Daromad" />
+                <Line yAxisId="count" type="monotone" dataKey="tashriflar" stroke="#3b82f6" strokeWidth={2} dot={false} name="Tashriflar" />
+                <Line yAxisId="revenue" type="monotone" dataKey="daromad" stroke="#10b981" strokeWidth={2} dot={false} name="Daromad" />
               </LineChart>
             </ResponsiveContainer>
           ) : (
@@ -484,7 +487,7 @@ export function DashboardPage() {
                       {formatCurrency(Number(visit.total_amount || 0))}
                     </td>
                     <td className="px-4 py-3">
-                      {Number(visit.debt_amount) > 0 ? (
+                      {Number(visit.debt_amount) > 0 && !['CANCELLED', 'NO_SHOW'].includes(visit.status) ? (
                         <span className="text-red-500 font-medium text-sm">
                           {formatCurrency(Number(visit.debt_amount))}
                         </span>

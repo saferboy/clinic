@@ -51,7 +51,7 @@ function RoomModal({ room, onClose, onSave, departments, saving }: {
     >
       <div className="grid grid-cols-2 gap-3">
         <div>
-          <label className="text-sm font-medium mb-1 block">Xona nomi</label>
+          <label className="text-sm font-medium mb-1 block">Xona nomi *</label>
           <input value={form.name} onChange={e => setForm({ ...form, name: e.target.value })}
             className="w-full px-3 py-2 rounded-xl border border-border bg-background text-sm focus:outline-none focus:ring-2 focus:ring-blue-500" placeholder="Terapiya Kabineti 1" />
         </div>
@@ -189,8 +189,23 @@ export function RoomsPage() {
     return () => fetchAbortRef.current?.abort();
   }, [pagination.page, pagination.limit, statusFilter]);
 
-  const handleSave = async (form: CreateRoomDto) => {
+  const handleSave = async (rawForm: CreateRoomDto) => {
     if (saving) return;
+    const form: CreateRoomDto = {
+      ...rawForm,
+      name: rawForm.name.trim(),
+      // Ixtiyoriy maydonlar: bo'sh satr yuborilsa backend validatsiyasi (MinLength) rad etadi
+      room_number: rawForm.room_number?.trim() || undefined,
+      description: rawForm.description?.trim() || undefined,
+    };
+    if (form.name.length < 3) {
+      toast.error("Xona nomi kamida 3 belgi bo'lishi kerak");
+      return;
+    }
+    if (form.room_number && !/^[0-9A-Za-z]+$/.test(form.room_number)) {
+      toast.error("Xona raqami faqat harf va raqamlardan iborat bo'lishi kerak");
+      return;
+    }
     try {
       setSaving(true);
       if (editRoom?.id) {

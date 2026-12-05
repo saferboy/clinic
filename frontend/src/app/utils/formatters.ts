@@ -13,6 +13,16 @@ export function formatDate(iso: string | null | undefined): string {
   return new Date(iso).toLocaleDateString(UZ);
 }
 
+/**
+ * Kalendar sanasi (tug'ilgan kun kabi, vaqtsiz) — 'YYYY-MM-DD...' qismini o'zini ko'rsatadi.
+ * new Date() orqali o'tkazilmaydi: UTC yarim tuni brauzerning mahalliy vaqtida oldingi kunga siljishi mumkin.
+ */
+export function formatCalendarDate(iso: string | null | undefined): string {
+  if (!iso) return '—';
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(iso);
+  return m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])).toLocaleDateString(UZ) : formatDate(iso);
+}
+
 export function formatTime(iso: string | null | undefined): string {
   if (!iso) return '—';
   return new Date(iso).toLocaleTimeString(UZ, { hour: '2-digit', minute: '2-digit' });

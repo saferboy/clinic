@@ -288,11 +288,11 @@ export class MonthlyReportService {
       _sum: { amount: true },
     });
 
+    // CANCELLED/NO_SHOW visitlar summasi va qarzi hisobga olinmaydi (to'lovi avansga o'tadi)
     const visitStats = await this.prisma.visit.aggregate({
-      where: {
+      where: billableVisitWhere({
         visit_date: { gte: startDate, lt: endDate },
-        deleted_at: null,
-      },
+      }),
       _sum: {
         total_amount: true,
         paid_amount: true,
@@ -340,11 +340,10 @@ export class MonthlyReportService {
       by: ['doctor_id'],
       _count: { id: true },
       _sum: { total_amount: true },
-      where: {
+      where: billableVisitWhere({
         visit_date: { gte: startDate, lt: endDate },
-        deleted_at: null,
         doctor_id: { not: null },
-      },
+      }),
     });
 
     const doctorIds = doctorVisits.map((item) => item.doctor_id!);

@@ -10,6 +10,7 @@ import * as ExcelJS from 'exceljs';
 
 import { toLocalDateString } from '../../../common/utils/date.util';
 import {
+  billableVisitWhere,
   computeCommissions,
   computeRoomUsage,
   money,
@@ -241,14 +242,14 @@ export class DailyReportService {
     });
 
     // Visit yig'indisi
+    // CANCELLED/NO_SHOW visitlar summasi va qarzi hisobga olinmaydi
     const visitStats = await this.prisma.visit.aggregate({
-      where: {
+      where: billableVisitWhere({
         visit_date: {
           gte: startOfDay,
           lt: endOfDay,
         },
-        deleted_at: null,
-      },
+      }),
       _sum: {
         total_amount: true,
         paid_amount: true,
@@ -292,14 +293,13 @@ export class DailyReportService {
       by: ['doctor_id'],
       _count: { id: true },
       _sum: { total_amount: true },
-      where: {
+      where: billableVisitWhere({
         visit_date: {
           gte: startOfDay,
           lt: endOfDay,
         },
-        deleted_at: null,
         doctor_id: { not: null },
-      },
+      }),
     });
 
     const doctorIds = doctorVisits.map((item) => item.doctor_id!);

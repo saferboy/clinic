@@ -425,11 +425,6 @@ function PasswordResetModal({ user, onClose, onReset }: {
         </div>
         <p className="text-sm text-muted-foreground">Foydalanuvchi: <span className="font-medium text-foreground">{user.fullName || user.login}</span></p>
       </div>
-          <div className="bg-muted/50 rounded-xl p-4">
-            <p className="text-sm text-muted-foreground">
-              Foydalanuvchi: <span className="font-medium text-foreground">{user.fullName || user.login}</span>
-            </p>
-          </div>
 
           <div className="flex items-center gap-3">
             <button
@@ -813,7 +808,10 @@ export function UsersPage() {
                   <div className="mt-3 pt-3 border-t border-border flex items-center justify-between">
                     <div className="text-xs text-muted-foreground">{user.phone || '—'}</div>
                     <div className="flex gap-2">
-                      <button title="Ruxsatlar" className="p-1.5 hover:bg-muted rounded-lg transition-colors text-muted-foreground">
+                      <button
+                        title="Ruxsatlar"
+                        onClick={() => setActiveView('permissions')}
+                        className="p-1.5 hover:bg-muted rounded-lg transition-colors text-muted-foreground">
                         <Shield size={14} />
                       </button>
                       {canUpdate && (

@@ -14,10 +14,10 @@ export class ServiceReportService {
 
     const visitServices = await this.prisma.visitService.findMany({
       where: {
-        created_at: { gte: startDate, lt: endDate },
         deleted_at: null,
-        // O'chirilgan va CANCELLED/NO_SHOW visitlar xizmatlari hisobga olinmaydi
-        visit: billableVisitWhere(),
+        // Davr tashrif sanasi bo'yicha (boshqa hisobotlar bilan bir xil);
+        // o'chirilgan va CANCELLED/NO_SHOW visitlar xizmatlari hisobga olinmaydi
+        visit: billableVisitWhere({ visit_date: { gte: startDate, lte: endDate } }),
       },
       include: {
         service: { include: { department: { select: { id: true, name: true } } } },
@@ -155,10 +155,10 @@ export class ServiceReportService {
       _count: { id: true },
       _sum: { total: true, quantity: true },
       where: {
-        created_at: { gte: startDate, lt: endDate },
         deleted_at: null,
-        // O'chirilgan va CANCELLED/NO_SHOW visitlar xizmatlari hisobga olinmaydi
-        visit: billableVisitWhere(),
+        // Davr tashrif sanasi bo'yicha (boshqa hisobotlar bilan bir xil);
+        // o'chirilgan va CANCELLED/NO_SHOW visitlar xizmatlari hisobga olinmaydi
+        visit: billableVisitWhere({ visit_date: { gte: startDate, lte: endDate } }),
       },
       orderBy: { _sum: { total: 'desc' } },
       take: limit,

@@ -116,7 +116,7 @@ export function ClientDetailDrawer({ client, onClose }: { client: Client; onClos
                         </div>
                         <div className="text-right">
                           <div className="font-medium">{formatCurrency(Number(v.total_amount))}</div>
-                          {Number(v.debt_amount) > 0 && <div className="text-red-500">Qarz: {formatCurrency(Number(v.debt_amount))}</div>}
+                          {Number(v.debt_amount) > 0 && !['CANCELLED', 'NO_SHOW'].includes(v.status) && <div className="text-red-500">Qarz: {formatCurrency(Number(v.debt_amount))}</div>}
                         </div>
                       </div>
                     ))}

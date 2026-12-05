@@ -137,14 +137,16 @@ export function SettingsPage() {
     if (activeTab === 'profile') {
       setIsSaving(true);
       try {
-        // Faqat to'ldirilgan maydonlarni yuborish (bo'shlarni yubormaslik)
+        // Faqat o'zgargan (va bo'sh bo'lmagan) maydonlarni yuborish
         const updateData: { full_name?: string; email?: string; phone?: string } = {};
-        
-        if (profileForm.full_name?.trim()) {
-          updateData.full_name = profileForm.full_name.trim();
+
+        const fullName = profileForm.full_name?.trim();
+        if (fullName && fullName !== (currentUser?.fullName || '')) {
+          updateData.full_name = fullName;
         }
-        if (profileForm.email?.trim()) {
-          updateData.email = profileForm.email.trim();
+        const email = profileForm.email?.trim();
+        if (email && email !== (currentUser?.email || '')) {
+          updateData.email = email;
         }
         if (profileForm.phone?.trim()) {
           const phoneError = validatePhone(profileForm.phone);
@@ -152,26 +154,17 @@ export function SettingsPage() {
             toast.error(phoneError);
             return;
           }
-          updateData.phone = normalizePhone(profileForm.phone);
+          const phone = normalizePhone(profileForm.phone);
+          if (phone !== normalizePhone(currentUser?.phone || '')) {
+            updateData.phone = phone;
+          }
         }
 
-        // Agar hech narsa to'ldirilmagan bo'lsa va parol ham yo'q bo'lsa
         const hasProfileChanges = Object.keys(updateData).length > 0;
-        const hasPasswordChanges = passwordForm.oldPassword || passwordForm.newPassword || passwordForm.confirmPassword;
+        const hasPasswordChanges = !!(passwordForm.oldPassword || passwordForm.newPassword || passwordForm.confirmPassword);
 
-        if (!hasProfileChanges && !hasPasswordChanges) {
-          toast.info('O\'zgartirish uchun ma\'lumot kiriting');
-          return;
-        }
-
-        // Profil ma'lumotlarini yangilash
-        if (hasProfileChanges) {
-          await updateProfile(updateData);
-          toast.success('Profil yangilandi');
-        }
-
-        // Agar parol maydonlari to'ldirilgan bo'lsa, parolni ham o'zgartirish
-        if (passwordForm.oldPassword || passwordForm.newPassword || passwordForm.confirmPassword) {
+        // Parol maydonlari avval tekshiriladi — xato bo'lsa profil ham saqlanmaydi
+        if (hasPasswordChanges) {
           if (!passwordForm.oldPassword || !passwordForm.newPassword || !passwordForm.confirmPassword) {
             toast.error('Parolni o\'zgartirish uchun barcha maydonlarni to\'ldiring');
             return;
@@ -185,7 +178,19 @@ export function SettingsPage() {
             toast.error(pwError);
             return;
           }
+        }
 
+        if (!hasProfileChanges && !hasPasswordChanges) {
+          toast.info('O\'zgarish yo\'q');
+          return;
+        }
+
+        if (hasProfileChanges) {
+          await updateProfile(updateData);
+          toast.success('Profil yangilandi');
+        }
+
+        if (hasPasswordChanges) {
           await changePassword(passwordForm.oldPassword, passwordForm.newPassword);
           setPasswordForm({ oldPassword: '', newPassword: '', confirmPassword: '' });
           toast.success('Parol muvaffaqiyatli o\'zgartirildi');
@@ -204,6 +209,10 @@ export function SettingsPage() {
           toast.error(phoneError);
           return;
         }
+      }
+      if (clinicForm.work_start && clinicForm.work_end && clinicForm.work_start >= clinicForm.work_end) {
+        toast.error("Ish boshlanish vaqti tugash vaqtidan oldin bo'lishi kerak");
+        return;
       }
       setClinicLoading(true);
       try {

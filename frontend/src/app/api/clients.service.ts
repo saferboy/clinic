@@ -136,8 +136,9 @@ export const clientsApi = {
   /**
    * Excel eksport (Blob)
    */
-  exportExcel: (query?: { status?: string; gender?: string; group_id?: number; full_name?: string }) => {
+  exportExcel: (query?: { status?: string; gender?: string; group_id?: number; full_name?: string; phone?: string }) => {
     const params = new URLSearchParams();
+    if (query?.phone) params.set('phone', query.phone);
     if (query?.status) params.set('status', query.status);
     if (query?.gender) params.set('gender', query.gender);
     if (query?.group_id) params.set('group_id', String(query.group_id));

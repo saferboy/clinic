@@ -3,7 +3,7 @@ import { useDebounce } from '../hooks/useDebounce';
 import { Plus, Edit, Trash2, Search, Phone, Eye, User, Download } from 'lucide-react';
 import { BaseModal } from '../components/ui/BaseModal';
 import { PaginationBar } from '../components/ui/PaginationBar';
-import { formatCurrency, formatDate } from '../utils/formatters';
+import { formatCurrency, formatCalendarDate } from '../utils/formatters';
 import { clientsApi, Client, ClientStats } from '../api/clients.service';
 import { sourcesApi, Source } from '../api/sources.service';
 import { saveBlob } from '../api/client';
@@ -143,17 +143,10 @@ export function ClientsPage() {
     if (fetchAbortRef.current) fetchAbortRef.current.abort();
     fetchAbortRef.current = new AbortController();
     const { signal } = fetchAbortRef.current;
-    // Raqam kiritilsa — telefon bo'yicha (backend faqat to'liq raqamni aniq moslik bilan qidiradi)
+    // Raqam kiritilsa — telefon bo'yicha (backend raqamlar bo'yicha qisman moslik qiladi: "93111" ham topiladi)
     const term = search.trim();
     const phoneQuery = isPhoneQuery(term);
-    const phone = phoneQuery ? completePhoneOrNull(term) : null;
-    if (phoneQuery && !phone) {
-      // To'liq bo'lmagan raqam — so'rov yubormasdan kutamiz
-      setClients([]);
-      setPagination(prev => ({ ...prev, total: 0, totalPages: 0 }));
-      setLoading(false);
-      return;
-    }
+    const phone = phoneQuery ? (completePhoneOrNull(term) ?? term.replace(/\D/g, '')) : null;
     try {
       setLoading(true);
       const response = await clientsApi.findMany({
@@ -277,6 +270,7 @@ export function ClientsPage() {
         gender: genderFilter !== 'ALL' ? genderFilter : undefined,
         group_id: groupFilter !== 'ALL' ? groupFilter : undefined,
         full_name: search && !isPhoneQuery(search) ? search : undefined,
+        phone: search && isPhoneQuery(search) ? search.replace(/\D/g, '') : undefined,
       });
       saveBlob(blob, `mijozlar-${new Date().toISOString().split('T')[0]}.xlsx`);
       toast.success('Excel fayli yuklandi');
@@ -411,7 +405,7 @@ export function ClientsPage() {
                         <div className="font-medium text-foreground">{client.full_name}</div>
                         <div className="text-xs text-muted-foreground">
                           {client.gender === 'MALE' ? 'Erkak' : 'Ayol'}
-                          {client.date_of_birth && ` · ${formatDate(client.date_of_birth)}`}
+                          {client.date_of_birth && ` · ${formatCalendarDate(client.date_of_birth)}`}
                         </div>
                       </div>
                     </div>
@@ -434,12 +428,20 @@ export function ClientsPage() {
                     )}
                   </td>
                   <td className="px-4 py-3">
-                    <span className={`font-medium text-sm ${client.balance < 0 ? 'text-red-600' : client.balance > 0 ? 'text-green-600' : 'text-muted-foreground'}`}>
-                      {client.balance < 0 ? '-' : ''}{formatCurrency(client.balance)}
-                    </span>
-                    {client.balance !== 0 && (
-                      <div className="text-[10px] text-muted-foreground">{client.balance < 0 ? 'qarz' : 'avans'}</div>
-                    )}
+                    {(() => {
+                      // Backend Decimal'ni satr ("0", "-600000") sifatida qaytaradi — raqamga o'giramiz
+                      const bal = Number(client.balance) || 0;
+                      return (
+                        <>
+                          <span className={`font-medium text-sm ${bal < 0 ? 'text-red-600' : bal > 0 ? 'text-green-600' : 'text-muted-foreground'}`}>
+                            {bal < 0 ? '-' : ''}{formatCurrency(Math.abs(bal))}
+                          </span>
+                          {bal !== 0 && (
+                            <div className="text-[10px] text-muted-foreground">{bal < 0 ? 'qarz' : 'avans'}</div>
+                          )}
+                        </>
+                      );
+                    })()}
                   </td>
                   <td className="px-4 py-3 text-center text-foreground font-medium">{client._count?.visits || 0}</td>
                   <td className="px-4 py-3">

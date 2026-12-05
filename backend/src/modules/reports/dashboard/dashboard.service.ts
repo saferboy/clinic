@@ -247,9 +247,15 @@ export class DashboardService {
       }
       trendMap.set(day, item);
     }
-    const visitTrend = [...trendMap.entries()]
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([date, v]) => ({ date, count: v.count, revenue: money(v.revenue) }));
+    // Davrdagi har bir kun (tashrif bo'lmagan kunlar 0) — aks holda grafik siyrak nuqtalar orasini silliq chizib yuboradi
+    const visitTrend: { date: string; count: number; revenue: number }[] = [];
+    const lastDay = toLocalDateString(to);
+    for (let d = startOfDay(from); ; d.setDate(d.getDate() + 1)) {
+      const day = toLocalDateString(d);
+      const v = trendMap.get(day);
+      visitTrend.push({ date: day, count: v?.count ?? 0, revenue: v ? money(v.revenue) : 0 });
+      if (day >= lastDay) break;
+    }
 
     // Xizmatlar taqsimoti: o'chirilgan va CANCELLED/NO_SHOW visitlar chiqarib tashlanadi
     const serviceDistribution = await this.prisma.visitService.groupBy({
