@@ -1,4 +1,4 @@
-import { api } from './client';
+import { api, isAuthRejection, clearStoredTokens } from './client';
 import type {
   BackendLoginResponse,
   BackendRefreshTokenResponse,
@@ -100,8 +100,10 @@ export const authService = {
       
       throw new Error('Token refresh failed');
     } catch (error) {
-      // Refresh muvaffaqiyatsiz - logout qilish
-      this.logout();
+      // Faqat refresh token rad etilganda (401/403) — brauzerdagi tokenlar tozalanadi.
+      // Backend ga /auth/logout yuborilmaydi: u token_version ni oshirib, boshqa qurilmalardagi
+      // sessiyalarni ham bekor qiladi. Tarmoq xatosi / 5xx da sessiya saqlanadi.
+      if (isAuthRejection(error)) clearStoredTokens();
       throw error;
     }
   },

@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
 import { User } from '../types';
 import { authService, mapBackendUser } from '../api/auth.service';
+import { isAuthRejection } from '../api/client';
 import { toast } from 'sonner';
 import { getErrorMessage } from '../utils/errors';
 
@@ -31,19 +32,29 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (stored && stored.user) {
         // Token mavjud, lekin expire bo'lgan bo'lishi mumkin
         // Avval user ma'lumotlarini backend dan olishga harakat qilamiz
+        // Backend vaqtincha javob bermasa (tarmoq xatosi / 5xx) — saqlangan user bilan davom etiladi,
+        // keyingi so'rovlar backend tiklangach ishlaydi. Chiqish faqat sessiya rad etilganda (401/403).
+        const keepStoredSession = () => setCurrentUser(stored.user as unknown as User);
         try {
           const user = await authService.getMe();
           setCurrentUser(user as User);
         } catch (err) {
-          // Token expire bo'lgan - refresh qilishga harakat
-          try {
-            await authService.refreshToken();
-            const user = await authService.getMe();
-            setCurrentUser(user as User);
-          } catch {
-            // Refresh ham muvaffaqiyatsiz - logout
-            authService.logout();
-            setCurrentUser(null);
+          if (!isAuthRejection(err)) {
+            keepStoredSession();
+          } else {
+            // Access token yaroqsiz — refresh qilishga harakat
+            try {
+              await authService.refreshToken();
+              const user = await authService.getMe();
+              setCurrentUser(user as User);
+            } catch (refreshErr) {
+              if (isAuthRejection(refreshErr)) {
+                // Sessiya haqiqatan tugagan — faqat lokal tozalash (refreshToken ichida bajarilgan)
+                setCurrentUser(null);
+              } else {
+                keepStoredSession();
+              }
+            }
           }
         }
       }

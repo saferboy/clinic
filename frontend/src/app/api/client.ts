@@ -26,6 +26,23 @@ interface ApiRequestOptions {
   signal?: AbortSignal;
 }
 
+/**
+ * Backend sessiyani aniq rad etdimi (401/403)?
+ * Faqat shunda tokenlar o'chiriladi va foydalanuvchi chiqariladi.
+ * Tarmoq xatosi / 5xx (backend qayta ishga tushmoqda, baza o'chgan) — vaqtinchalik, sessiya saqlanadi.
+ */
+export const isAuthRejection = (err: unknown): boolean => {
+  const status = (err as any)?.status;
+  return (err as any)?.authRejected === true || status === 401 || status === 403;
+};
+
+/** Faqat brauzerdagi tokenlarni tozalash (backend ga logout yuborilmaydi) */
+export const clearStoredTokens = () => {
+  localStorage.removeItem('access_token');
+  localStorage.removeItem('refresh_token');
+  localStorage.removeItem('clinic_auth');
+};
+
 // Refresh token jarayonini boshqarish uchun flag
 let isRefreshing = false;
 let failedQueue: Array<{
@@ -70,52 +87,53 @@ export class ApiClient {
     const refreshToken = localStorage.getItem('refresh_token');
 
     if (!refreshToken) {
-      throw new Error('Refresh token mavjud emas');
+      const err = new Error('Refresh token mavjud emas');
+      (err as any).authRejected = true;
+      throw err;
     }
 
-    try {
-      const response = await fetch(`${this.baseUrl}/auth/refresh`, {
-        method: 'POST',
-        headers: this.getDefaultHeaders(),
-        body: JSON.stringify({ refreshToken }),
-      });
+    // Tarmoq xatosi (backend o'chiq / qayta ishga tushmoqda) — fetch o'zi throw qiladi;
+    // bu vaqtinchalik holat, tokenlar o'chirilmaydi
+    const response = await fetch(`${this.baseUrl}/auth/refresh`, {
+      method: 'POST',
+      headers: this.getDefaultHeaders(),
+      body: JSON.stringify({ refreshToken }),
+    });
 
-      if (!response.ok) {
-        throw new Error('Token refresh failed');
+    if (!response.ok) {
+      const err = await this.buildError(response);
+      if (isAuthRejection(err)) {
+        // Refresh token rad etildi (muddati tugagan / sessiya bekor qilingan) — haqiqiy chiqish
+        (err as any).authRejected = true;
+        clearStoredTokens();
       }
+      throw err;
+    }
 
-      const data = await response.json();
-
-      if (data.success && data.data) {
-        const { accessToken, refreshToken: newRefreshToken } = data.data;
-
-        localStorage.setItem('access_token', accessToken);
-        localStorage.setItem('refresh_token', newRefreshToken);
-
-        // Stored auth ni yangilash
-        const stored = localStorage.getItem('clinic_auth');
-        if (stored) {
-          try {
-            const authData = JSON.parse(stored);
-            authData.accessToken = accessToken;
-            authData.refreshToken = newRefreshToken;
-            localStorage.setItem('clinic_auth', JSON.stringify(authData));
-          } catch (e) {
-            console.error('Failed to update stored auth:', e);
-          }
-        }
-
-        return accessToken;
-      }
-
+    const data = await response.json();
+    if (!data.success || !data.data) {
+      // 200, lekin kutilmagan format — vaqtinchalik xato deb hisoblanadi
       throw new Error('Token refresh failed');
-    } catch (error) {
-      // Refresh muvaffaqiyatsiz - barcha tokenlarni tozalash
-      localStorage.removeItem('access_token');
-      localStorage.removeItem('refresh_token');
-      localStorage.removeItem('clinic_auth');
-      throw error;
     }
+
+    const { accessToken, refreshToken: newRefreshToken } = data.data;
+    localStorage.setItem('access_token', accessToken);
+    localStorage.setItem('refresh_token', newRefreshToken);
+
+    // Stored auth ni yangilash
+    const stored = localStorage.getItem('clinic_auth');
+    if (stored) {
+      try {
+        const authData = JSON.parse(stored);
+        authData.accessToken = accessToken;
+        authData.refreshToken = newRefreshToken;
+        localStorage.setItem('clinic_auth', JSON.stringify(authData));
+      } catch (e) {
+        console.error('Failed to update stored auth:', e);
+      }
+    }
+
+    return accessToken;
   }
 
   /**
@@ -169,8 +187,10 @@ export class ApiClient {
         processQueue(null, newToken);
       } catch (refreshError) {
         processQueue(refreshError, null);
-        // Login sahifasiga redirect qilish
-        window.location.href = '/login';
+        // Faqat sessiya rad etilganda login sahifasiga; vaqtinchalik xatoda foydalanuvchi joyida qoladi
+        if (isAuthRejection(refreshError) && window.location.pathname !== '/login') {
+          window.location.href = '/login';
+        }
         throw refreshError;
       } finally {
         isRefreshing = false;
